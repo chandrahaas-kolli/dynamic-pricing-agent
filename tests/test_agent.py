@@ -388,6 +388,27 @@ def test_build_chat_model_anthropic_missing_key_raises_value_error(monkeypatch):
         _build_chat_model()
 
 
+def test_build_chat_model_anthropic_sets_otel_env_default_without_override(
+    monkeypatch,
+):
+    # langfuse/langfuse#18978 regression guard: building the anthropic
+    # client must set ANTHROPIC_OPEN_TELEMETRY=false by default (os.environ,
+    # not just Settings -- the SDK reads the real environment), but must
+    # never clobber a value an operator already exported themselves.
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-key")
+    get_settings.cache_clear()
+
+    monkeypatch.delenv("ANTHROPIC_OPEN_TELEMETRY", raising=False)
+    _build_chat_model()
+    assert os.environ["ANTHROPIC_OPEN_TELEMETRY"] == "false"
+
+    monkeypatch.delenv("ANTHROPIC_OPEN_TELEMETRY", raising=False)
+    monkeypatch.setenv("ANTHROPIC_OPEN_TELEMETRY", "true")
+    _build_chat_model()
+    assert os.environ["ANTHROPIC_OPEN_TELEMETRY"] == "true"
+
+
 def test_get_step_llm_builds_from_the_active_provider(monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER", "anthropic")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-key")

@@ -31,6 +31,7 @@ stream, or anything else -- carries that limit automatically; no caller
 passes it.
 """
 
+import os
 import sqlite3
 import time
 from functools import lru_cache
@@ -104,6 +105,17 @@ def _build_chat_model():
     settings = get_settings()
     active = active_llm_config()
     if active.provider == "anthropic":
+        # langfuse/langfuse#18978: the anthropic SDK emits its own
+        # OpenTelemetry span on top of LangChain's callback-based generation
+        # span, double-recording every call in Langfuse; confirmed fixed by
+        # disabling the SDK's own otel instrumentation. setdefault, not
+        # setenv: the SDK reads this from the environment itself, and
+        # Settings loading ANTHROPIC_OPEN_TELEMETRY from .env (if ever
+        # added) would never reach os.environ -- pydantic Settings keeps
+        # .env values to itself -- so this must set the environment
+        # variable directly; setdefault still leaves an operator's own
+        # already-exported value untouched.
+        os.environ.setdefault("ANTHROPIC_OPEN_TELEMETRY", "false")
         if (
             settings.anthropic_api_key is None
             or not settings.anthropic_api_key.get_secret_value()
