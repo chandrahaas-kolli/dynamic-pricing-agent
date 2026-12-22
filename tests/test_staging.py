@@ -55,6 +55,8 @@ def test_init_db_creates_llm_calls_with_expected_columns(conn):
         ("input_price_per_mtok", "REAL", 1),
         ("output_price_per_mtok", "REAL", 1),
         ("estimated_cost_usd", "REAL", 0),
+        ("provider", "TEXT", 0),
+        ("model_id", "TEXT", 0),
         ("created_at", "TEXT", 1),
     ]
 
@@ -74,6 +76,8 @@ def test_record_llm_calls_round_trip(conn):
             3.0,
             15.0,
             0.0006,
+            "bedrock",
+            "global.anthropic.claude-sonnet-4-6",
         ),
         (
             "r1",
@@ -88,6 +92,8 @@ def test_record_llm_calls_round_trip(conn):
             3.0,
             15.0,
             None,
+            "bedrock",
+            "global.anthropic.claude-sonnet-4-6",
         ),
     ]
     record_llm_calls(conn, rows)
@@ -95,7 +101,7 @@ def test_record_llm_calls_round_trip(conn):
         """
         SELECT run_id, product_id, observed_at, call, attempt, input_tokens,
                output_tokens, outcome, request_id, input_price_per_mtok,
-               output_price_per_mtok, estimated_cost_usd
+               output_price_per_mtok, estimated_cost_usd, provider, model_id
         FROM llm_calls
         ORDER BY attempt
         """
@@ -124,6 +130,8 @@ def test_record_llm_calls_not_null_violation_raises_and_inserts_nothing(conn):
             3.0,
             15.0,
             0.0006,
+            "bedrock",
+            "global.anthropic.claude-sonnet-4-6",
         ),
         (
             None,
@@ -138,6 +146,8 @@ def test_record_llm_calls_not_null_violation_raises_and_inserts_nothing(conn):
             3.0,
             15.0,
             None,
+            "bedrock",
+            "global.anthropic.claude-sonnet-4-6",
         ),
     ]
     with pytest.raises(sqlite3.IntegrityError):
@@ -163,6 +173,8 @@ def test_run_cost_sums_only_its_own_run(conn):
                 3.0,
                 15.0,
                 0.006,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             ),
             (
                 "r1",
@@ -177,6 +189,8 @@ def test_run_cost_sums_only_its_own_run(conn):
                 3.0,
                 15.0,
                 0.003,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             ),
             (
                 "r2",
@@ -191,6 +205,8 @@ def test_run_cost_sums_only_its_own_run(conn):
                 3.0,
                 15.0,
                 999.0,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             ),
         ],
     )
@@ -217,6 +233,8 @@ def test_run_cost_counts_null_cost_rows_separately_from_the_sum(conn):
                 3.0,
                 15.0,
                 0.006,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             ),
             (
                 "r1",
@@ -231,6 +249,8 @@ def test_run_cost_counts_null_cost_rows_separately_from_the_sum(conn):
                 3.0,
                 15.0,
                 None,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             ),
         ],
     )
@@ -263,6 +283,8 @@ def test_decision_cost_filters_to_one_product_and_observation_within_a_run(conn)
                 3.0,
                 15.0,
                 0.006,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             ),
             (
                 "r1",
@@ -277,6 +299,8 @@ def test_decision_cost_filters_to_one_product_and_observation_within_a_run(conn)
                 3.0,
                 15.0,
                 0.009,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             ),
             (
                 "r1",
@@ -291,6 +315,8 @@ def test_decision_cost_filters_to_one_product_and_observation_within_a_run(conn)
                 3.0,
                 15.0,
                 0.012,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             ),
             (
                 "r2",
@@ -305,6 +331,8 @@ def test_decision_cost_filters_to_one_product_and_observation_within_a_run(conn)
                 3.0,
                 15.0,
                 0.015,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             ),
         ],
     )

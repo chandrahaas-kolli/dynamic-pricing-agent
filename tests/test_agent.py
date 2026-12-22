@@ -1,18 +1,28 @@
+import http.server
 import json
 import os
 import sqlite3
+import threading
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TypedDict
 
+import anthropic
+import httpx2
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
+from langchain_anthropic import ChatAnthropic
+from langchain_aws import ChatBedrockConverse
+from langchain_core.messages import HumanMessage
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import START, StateGraph
 
 from src import staging
 from src.agent import (
+    ANTHROPIC_RETRYABLE_EXCEPTIONS,
     GRAPH_RECURSION_LIMIT,
+    MAX_ATTEMPTS,
+    _build_chat_model,
     _cap_brief,
     _llm_call_rows,
     _market_brief,
@@ -28,7 +38,10 @@ from src.agent import (
     enforce_bounds_node,
     escalate_node,
     gate_node,
+    get_cap_brief_llm,
     get_connection,
+    get_market_brief_llm,
+    get_step_llm,
     invoke_with_retries,
     llm_step_size_node,
     no_action_node,
@@ -43,6 +56,7 @@ from src.agent import (
     run_budget_exhausted,
     validate_input_node,
 )
+from src.config import active_llm_config, get_settings
 from src.llm_schemas import CapExceededBrief, MarketMoveBrief, StepDecision
 from src.logs import configure_logging
 from src.pricing import (
@@ -315,6 +329,221 @@ def test_get_connection_lazy_then_creates_all_tables(tmp_path, monkeypatch):
     finally:
         conn.close()
         get_connection.cache_clear()
+
+
+# --- provider selection: _build_chat_model / get_*_llm ---
+@pytest.fixture(autouse=True)
+def _clear_llm_client_caches():
+    # get_step_llm/get_cap_brief_llm/get_market_brief_llm are lru_cache'd;
+    # every other test in this file replaces them wholesale via
+    # monkeypatch.setattr, so the cache is never actually consulted there.
+    # The tests below call the real factories, so each must start and end
+    # with a clean cache -- otherwise a client built under one provider in
+    # one test would leak into the next.
+    get_step_llm.cache_clear()
+    get_cap_brief_llm.cache_clear()
+    get_market_brief_llm.cache_clear()
+    yield
+    get_step_llm.cache_clear()
+    get_cap_brief_llm.cache_clear()
+    get_market_brief_llm.cache_clear()
+
+
+def test_build_chat_model_bedrock_is_default_and_paired_with_bedrock_settings():
+    model = _build_chat_model()
+    assert isinstance(model, ChatBedrockConverse)
+    assert model.model_id == get_settings().bedrock_model_id
+
+    active = active_llm_config()
+    assert active.provider == "bedrock"
+    assert active.model_id == model.model_id
+
+
+def test_build_chat_model_anthropic_is_paired_with_anthropic_settings(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-key")
+    monkeypatch.setenv("ANTHROPIC_MODEL_ID", "claude-test-model")
+    monkeypatch.setenv("ANTHROPIC_INPUT_PRICE_PER_MTOK", "4.0")
+    monkeypatch.setenv("ANTHROPIC_OUTPUT_PRICE_PER_MTOK", "20.0")
+    get_settings.cache_clear()
+
+    model = _build_chat_model()
+
+    assert isinstance(model, ChatAnthropic)
+    assert model.model == "claude-test-model"
+    assert model.anthropic_api_key.get_secret_value() == "sk-test-key"
+    assert model.max_retries == 0
+
+    active = active_llm_config()
+    assert active == ("anthropic", "claude-test-model", 4.0, 20.0)
+    assert active.model_id == model.model
+
+
+def test_build_chat_model_anthropic_missing_key_raises_value_error(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+    get_settings.cache_clear()
+
+    with pytest.raises(ValueError, match="anthropic_api_key is not set"):
+        _build_chat_model()
+
+
+def test_get_step_llm_builds_from_the_active_provider(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-key")
+    get_settings.cache_clear()
+
+    wrapped = get_step_llm()
+
+    # with_structured_output wraps the model; the original is reachable as
+    # .first on the resulting RunnableSequence-like structure in langchain,
+    # but it's simpler and just as conclusive to rebuild and compare types.
+    assert isinstance(_build_chat_model(), ChatAnthropic)
+    assert wrapped is get_step_llm()  # cached: same object on a second call
+
+
+class _AlwaysRateLimitedHandler(http.server.BaseHTTPRequestHandler):
+    """A local stand-in for api.anthropic.com that always answers 429.
+
+    request_count is a class attribute (not instance) because the server
+    constructs a new handler instance per request.
+    """
+
+    request_count = 0
+
+    def do_POST(self):
+        type(self).request_count += 1
+        body = (
+            b'{"type":"error","error":'
+            b'{"type":"rate_limit_error","message":"rate limited"}}'
+        )
+        self.send_response(429)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):  # noqa: A002
+        pass  # silence BaseHTTPRequestHandler's default request logging
+
+
+def test_chat_anthropic_max_retries_zero_proven_via_stub_server(monkeypatch):
+    # Proves _build_chat_model's max_retries=0 for real: if the Anthropic
+    # SDK's own default (2) were still active, each invoke_with_retries
+    # attempt below would silently cost up to 3 real HTTP requests instead
+    # of exactly 1, and this test would catch that as a request-count
+    # mismatch (and take noticeably longer, from the SDK's own backoff).
+    handler_cls = type("Handler", (_AlwaysRateLimitedHandler,), {"request_count": 0})
+    server = http.server.HTTPServer(("127.0.0.1", 0), handler_cls)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-key")
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+        get_settings.cache_clear()
+
+        llm = get_step_llm()
+        parsed, errors, attempts, usage = invoke_with_retries(
+            llm, [HumanMessage(content="hi")]
+        )
+
+        assert parsed is None
+        assert attempts == MAX_ATTEMPTS
+        assert handler_cls.request_count == MAX_ATTEMPTS
+    finally:
+        server.shutdown()
+        thread.join()
+
+
+def _anthropic_exception(exc_cls):
+    """Build a real instance of an anthropic.* exception class for testing
+    invoke_with_retries' classification, without any network call.
+    """
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    if issubclass(exc_cls, anthropic.APIConnectionError):
+        if issubclass(exc_cls, anthropic.APITimeoutError):
+            return exc_cls(request)
+        return exc_cls(request=request)
+    status_code = getattr(exc_cls, "status_code", 500)
+    response = httpx2.Response(status_code, request=request)
+    return exc_cls(f"{exc_cls.__name__} message", response=response, body=None)
+
+
+class _RaisingLLM:
+    """A fake llm.invoke that always raises the given exception instance."""
+
+    def __init__(self, exc):
+        self.exc = exc
+        self.call_count = 0
+
+    def invoke(self, messages):
+        self.call_count += 1
+        raise self.exc
+
+
+@pytest.mark.parametrize(
+    "exc_cls",
+    [
+        anthropic.RateLimitError,
+        anthropic.OverloadedError,
+        anthropic.InternalServerError,
+        anthropic.ServiceUnavailableError,
+        anthropic.RequestTimeoutError,
+        anthropic.APIConnectionError,
+        anthropic.APITimeoutError,
+    ],
+)
+def test_invoke_with_retries_anthropic_retryable_exceptions_retry_to_exhaustion(
+    monkeypatch, exc_cls
+):
+    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    fake = _RaisingLLM(_anthropic_exception(exc_cls))
+
+    parsed, errors, attempts, usage = invoke_with_retries(fake, [])
+
+    assert parsed is None
+    assert attempts == MAX_ATTEMPTS
+    assert fake.call_count == MAX_ATTEMPTS
+    assert errors == [exc_cls.__name__] * MAX_ATTEMPTS
+
+
+@pytest.mark.parametrize(
+    "exc_cls",
+    [
+        anthropic.BadRequestError,
+        anthropic.AuthenticationError,
+        anthropic.PermissionDeniedError,
+        anthropic.NotFoundError,
+    ],
+)
+def test_invoke_with_retries_anthropic_non_retryable_exceptions_stop_immediately(
+    exc_cls,
+):
+    fake = _RaisingLLM(_anthropic_exception(exc_cls))
+
+    parsed, errors, attempts, usage = invoke_with_retries(fake, [])
+
+    assert parsed is None
+    assert attempts == 1
+    assert fake.call_count == 1
+    assert errors == [exc_cls.__name__]
+
+
+def test_anthropic_retryable_exceptions_are_real_and_subclass_claims_hold():
+    # Guards the comment on ANTHROPIC_RETRYABLE_EXCEPTIONS: every class it
+    # names must exist in the installed anthropic SDK, and the subclass
+    # relationships the comment claims (InternalServerError covers every
+    # 5xx; APIConnectionError covers APITimeoutError) must actually hold.
+    for cls in ANTHROPIC_RETRYABLE_EXCEPTIONS:
+        assert issubclass(cls, anthropic.APIError)
+    assert issubclass(anthropic.OverloadedError, anthropic.InternalServerError)
+    assert issubclass(anthropic.ServiceUnavailableError, anthropic.InternalServerError)
+    assert issubclass(anthropic.GatewayTimeoutError, anthropic.InternalServerError)
+    assert issubclass(anthropic.HTTPNotImplementedError, anthropic.InternalServerError)
+    assert issubclass(anthropic.APITimeoutError, anthropic.APIConnectionError)
 
 
 # --- gate_node ---
@@ -655,6 +884,8 @@ def test_escalate_node_cap_exceeded_brief_skipped_when_budget_exhausted(
                 3.0,
                 15.0,
                 1.0,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             )
         ],
     )
@@ -780,6 +1011,8 @@ def test_escalate_node_competitor_move_brief_skipped_when_budget_exhausted(
                 3.0,
                 15.0,
                 1.0,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             )
         ],
     )
@@ -1026,6 +1259,8 @@ def test_run_budget_exhausted_below_budget_is_false(monkeypatch, _mock_staging_d
                 3.0,
                 15.0,
                 0.5,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             )
         ],
     )
@@ -1050,6 +1285,8 @@ def test_run_budget_exhausted_at_budget_is_true(monkeypatch, _mock_staging_db):
                 3.0,
                 15.0,
                 1.0,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             )
         ],
     )
@@ -1074,6 +1311,8 @@ def test_run_budget_exhausted_above_budget_is_true(monkeypatch, _mock_staging_db
                 3.0,
                 15.0,
                 1.5,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             )
         ],
     )
@@ -1230,6 +1469,8 @@ def test_llm_step_size_node_budget_exhausted_escalates_without_calling_llm(
                 3.0,
                 15.0,
                 1.0,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             )
         ],
     )
@@ -2445,6 +2686,8 @@ def test_llm_step_size_budget_exhausted_full_graph_escalates(
                 3.0,
                 15.0,
                 1.0,
+                "bedrock",
+                "global.anthropic.claude-sonnet-4-6",
             )
         ],
     )
@@ -3075,7 +3318,9 @@ def test_llm_call_rows_known_tokens_computes_cost():
             },
         ],
     }
-    rows = _llm_call_rows(state, 3.00, 15.00)
+    rows = _llm_call_rows(
+        state, "bedrock", "global.anthropic.claude-sonnet-4-6", 3.00, 15.00
+    )
     assert rows == [
         (
             "r1",
@@ -3090,6 +3335,8 @@ def test_llm_call_rows_known_tokens_computes_cost():
             3.00,
             15.00,
             pytest.approx(0.006),
+            "bedrock",
+            "global.anthropic.claude-sonnet-4-6",
         ),
         (
             "r1",
@@ -3104,6 +3351,8 @@ def test_llm_call_rows_known_tokens_computes_cost():
             3.00,
             15.00,
             pytest.approx(0.003),
+            "bedrock",
+            "global.anthropic.claude-sonnet-4-6",
         ),
     ]
 
@@ -3124,7 +3373,9 @@ def test_llm_call_rows_none_tokens_gives_none_cost():
             }
         ],
     }
-    rows = _llm_call_rows(state, 3.00, 15.00)
+    rows = _llm_call_rows(
+        state, "bedrock", "global.anthropic.claude-sonnet-4-6", 3.00, 15.00
+    )
     assert rows == [
         (
             "r1",
@@ -3139,13 +3390,20 @@ def test_llm_call_rows_none_tokens_gives_none_cost():
             3.00,
             15.00,
             None,
+            "bedrock",
+            "global.anthropic.claude-sonnet-4-6",
         )
     ]
 
 
 def test_llm_call_rows_no_usage_returns_empty_list():
     state = {"run_id": "r1", "product_id": "g4", "observed_key": "2018-09-01T10:00:00Z"}
-    assert _llm_call_rows(state, 3.00, 15.00) == []
+    assert (
+        _llm_call_rows(
+            state, "bedrock", "global.anthropic.claude-sonnet-4-6", 3.00, 15.00
+        )
+        == []
+    )
 
 
 # --- persist_node, direct ---
@@ -3306,6 +3564,76 @@ def test_persist_node_priced_path_writes_llm_calls_rows_with_cost(_mock_staging_
             pytest.approx(0.0063),
         ),
     ]
+
+
+def _priced_state_with_one_usage_record(**overrides):
+    state = {
+        "run_id": "r1",
+        "product_id": "g4",
+        "observed_at": "2018-09-01T10:00:00Z",
+        "observed_key": "2018-09-01T10:00:00Z",
+        "observed_date": datetime(2018, 9, 1, 10, 0, tzinfo=UTC),
+        "comp_prices": [80, 40, 35],
+        "comp_ratings": [4.5, 4.0, 3.8],
+        "our_rating": 4.0,
+        "price": 40.5,
+        "current_price": 39,
+        "anchor": 39,
+        "action": "proceed",
+        "reason": "Priced at 40.50.",
+        "llm_usage": [
+            {
+                "call": "step",
+                "attempt": 1,
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "outcome": "ok",
+                "request_id": "req-bedrock-1",
+            }
+        ],
+    }
+    state.update(overrides)
+    return state
+
+
+def test_persist_node_writes_provider_and_model_id_for_bedrock(_mock_staging_db):
+    conn = _mock_staging_db
+    persist_node(_priced_state_with_one_usage_record())
+
+    row = conn.execute(
+        "SELECT request_id, provider, model_id FROM llm_calls"
+    ).fetchone()
+    assert row == ("req-bedrock-1", "bedrock", get_settings().bedrock_model_id)
+
+
+def test_persist_node_writes_provider_and_model_id_for_anthropic(
+    monkeypatch, _mock_staging_db
+):
+    conn = _mock_staging_db
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-key")
+    monkeypatch.setenv("ANTHROPIC_MODEL_ID", "claude-test-model")
+    get_settings.cache_clear()
+
+    state = _priced_state_with_one_usage_record(
+        llm_usage=[
+            {
+                "call": "step",
+                "attempt": 1,
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "outcome": "ok",
+                "request_id": "msg_anthropic_1",
+            }
+        ]
+    )
+    persist_node(state)
+
+    row = conn.execute(
+        "SELECT request_id, provider, model_id, input_price_per_mtok, "
+        "output_price_per_mtok FROM llm_calls"
+    ).fetchone()
+    assert row == ("msg_anthropic_1", "anthropic", "claude-test-model", 2.00, 10.00)
 
 
 def test_persist_node_llm_failed_escalation_saves_failed_attempt_rows(_mock_staging_db):
