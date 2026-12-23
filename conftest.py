@@ -35,6 +35,23 @@ def _force_tracing_off(request, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _pin_llm_provider_to_bedrock(request, monkeypatch):
+    """No test depends on the local .env's provider choice or a real
+    Anthropic key: pin LLM_PROVIDER to "bedrock" (the default is
+    "anthropic") and blank ANTHROPIC_API_KEY, both of which beat the .env
+    file the same way _force_tracing_off's keys do. Skipped for tests
+    marked @pytest.mark.live, which keep real settings.
+    """
+    if "live" in request.keywords:
+        yield
+        return
+    monkeypatch.setenv("LLM_PROVIDER", "bedrock")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+    get_settings.cache_clear()
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _reset_pricing_agent_logger():
     # The "pricing_agent" logger is a module-global singleton (logging's own
     # name registry), so without this it would carry handlers and a level

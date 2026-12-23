@@ -10,7 +10,7 @@ rather than rejected.
 
 import os
 from functools import lru_cache
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from botocore.config import Config
 from pydantic import Field, SecretStr, field_validator
@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     """Declares every setting this app reads, with its default and validation."""
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    # Which provider builds the LLM clients in src/agent.py; see
+    # active_llm_config. Bedrock stays available via LLM_PROVIDER=bedrock.
+    llm_provider: Literal["bedrock", "anthropic"] = Field(default="anthropic")
     bedrock_region: str = Field(default="us-east-1", pattern=r"^[a-z]{2}(-[a-z]+)+-\d$")
     bedrock_model_id: str = Field(
         default="global.anthropic.claude-sonnet-4-6", min_length=1
@@ -33,6 +36,17 @@ class Settings(BaseSettings):
     # per 1M tokens; used only for estimated cost, not billing truth.
     bedrock_input_price_per_mtok: float = Field(default=3.00, gt=0)
     bedrock_output_price_per_mtok: float = Field(default=15.00, gt=0)
+    # Anthropic's own API, used only when llm_provider == "anthropic". Absent
+    # or empty (the default) means no client can be built for it; the
+    # factories in src/agent.py raise a clear error at build time, not here,
+    # since Settings validates at startup regardless of which provider a
+    # later run actually selects.
+    anthropic_api_key: SecretStr | None = Field(default=None)
+    anthropic_model_id: str = Field(default="claude-sonnet-5-5", min_length=1)
+    # Anthropic first-party list price, in USD per 1M tokens; used only for
+    # estimated cost, not billing truth.
+    anthropic_input_price_per_mtok: float = Field(default=2.00, gt=0)
+    anthropic_output_price_per_mtok: float = Field(default=10.00, gt=0)
     # Optional: tracing is on only when both keys are present and non-empty;
     # absent or empty (the default) means tracing is off and no Langfuse
     # client is ever created. langfuse_secret_key is a SecretStr so it never
@@ -70,6 +84,36 @@ def get_settings():
     automatically (see conftest.py).
     """
     return Settings()
+
+
+class ActiveLLM(NamedTuple):
+    """The provider, model_id and per-token prices currently selected by
+    Settings.llm_provider -- one object, so a caller can never pair one
+    provider's model with another provider's price.
+    """
+
+    provider: str
+    model_id: str
+    input_price_per_mtok: float
+    output_price_per_mtok: float
+
+
+def active_llm_config() -> ActiveLLM:
+    """Return the ActiveLLM for whichever provider Settings.llm_provider selects."""
+    settings = get_settings()
+    if settings.llm_provider == "anthropic":
+        return ActiveLLM(
+            "anthropic",
+            settings.anthropic_model_id,
+            settings.anthropic_input_price_per_mtok,
+            settings.anthropic_output_price_per_mtok,
+        )
+    return ActiveLLM(
+        "bedrock",
+        settings.bedrock_model_id,
+        settings.bedrock_input_price_per_mtok,
+        settings.bedrock_output_price_per_mtok,
+    )
 
 
 def bedrock_client_config() -> Config:

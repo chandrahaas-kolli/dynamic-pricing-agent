@@ -3,13 +3,20 @@ import re
 import pydantic
 import pytest
 
-from src.config import Settings, bedrock_client_config, get_settings
+from src.config import (
+    ActiveLLM,
+    Settings,
+    active_llm_config,
+    bedrock_client_config,
+    get_settings,
+)
 
 
 @pytest.fixture(autouse=True)
 def _isolate_env(monkeypatch):
     # Settings reads the developer's real .env and shell env by default;
     # strip anything that could leak into these tests.
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
     monkeypatch.delenv("BEDROCK_REGION", raising=False)
     monkeypatch.delenv("BEDROCK_MODEL_ID", raising=False)
     monkeypatch.delenv("STAGING_DB_PATH", raising=False)
@@ -18,6 +25,10 @@ def _isolate_env(monkeypatch):
     monkeypatch.delenv("BEDROCK_MAX_TOKENS", raising=False)
     monkeypatch.delenv("BEDROCK_INPUT_PRICE_PER_MTOK", raising=False)
     monkeypatch.delenv("BEDROCK_OUTPUT_PRICE_PER_MTOK", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_MODEL_ID", raising=False)
+    monkeypatch.delenv("ANTHROPIC_INPUT_PRICE_PER_MTOK", raising=False)
+    monkeypatch.delenv("ANTHROPIC_OUTPUT_PRICE_PER_MTOK", raising=False)
     monkeypatch.delenv("LANGFUSE_PUBLIC_KEY", raising=False)
     monkeypatch.delenv("LANGFUSE_SECRET_KEY", raising=False)
     monkeypatch.delenv("LANGFUSE_BASE_URL", raising=False)
@@ -27,6 +38,7 @@ def _isolate_env(monkeypatch):
 
 def test_defaults_load():
     settings = Settings(_env_file=None)
+    assert settings.llm_provider == "anthropic"
     assert settings.bedrock_region == "us-east-1"
     assert settings.bedrock_model_id == "global.anthropic.claude-sonnet-4-6"
     assert settings.staging_db_path == "data/staging.db"
@@ -35,6 +47,10 @@ def test_defaults_load():
     assert settings.bedrock_max_tokens == 1024
     assert settings.bedrock_input_price_per_mtok == 3.00
     assert settings.bedrock_output_price_per_mtok == 15.00
+    assert settings.anthropic_api_key is None
+    assert settings.anthropic_model_id == "claude-sonnet-5-5"
+    assert settings.anthropic_input_price_per_mtok == 2.00
+    assert settings.anthropic_output_price_per_mtok == 10.00
     assert settings.langfuse_public_key is None
     assert settings.langfuse_secret_key is None
     assert settings.langfuse_base_url == "https://us.cloud.langfuse.com"
@@ -203,3 +219,68 @@ def test_max_run_cost_usd_rejects_zero_and_negative(monkeypatch, value):
     monkeypatch.setenv("MAX_RUN_COST_USD", value)
     with pytest.raises(pydantic.ValidationError):
         Settings(_env_file=None)
+
+
+def test_llm_provider_accepts_bedrock(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "bedrock")
+    settings = Settings(_env_file=None)
+    assert settings.llm_provider == "bedrock"
+
+
+def test_llm_provider_rejects_unknown_value(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "openai")
+    with pytest.raises(pydantic.ValidationError):
+        Settings(_env_file=None)
+
+
+def test_anthropic_env_vars_override_defaults(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-real")
+    monkeypatch.setenv("ANTHROPIC_MODEL_ID", "claude-custom")
+    monkeypatch.setenv("ANTHROPIC_INPUT_PRICE_PER_MTOK", "4.0")
+    monkeypatch.setenv("ANTHROPIC_OUTPUT_PRICE_PER_MTOK", "20.0")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.anthropic_api_key.get_secret_value() == "sk-real"
+    assert settings.anthropic_model_id == "claude-custom"
+    assert settings.anthropic_input_price_per_mtok == 4.0
+    assert settings.anthropic_output_price_per_mtok == 20.0
+
+
+@pytest.mark.parametrize(
+    "env_var",
+    ["ANTHROPIC_INPUT_PRICE_PER_MTOK", "ANTHROPIC_OUTPUT_PRICE_PER_MTOK"],
+)
+@pytest.mark.parametrize("value", ["0", "-1"])
+def test_anthropic_price_rejects_zero_and_negative(monkeypatch, env_var, value):
+    monkeypatch.setenv(env_var, value)
+    with pytest.raises(pydantic.ValidationError):
+        Settings(_env_file=None)
+
+
+def test_anthropic_api_key_never_appears_in_repr(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-super-secret")
+    settings = Settings(_env_file=None)
+
+    assert "sk-super-secret" not in repr(settings)
+    assert "sk-super-secret" not in repr(settings.anthropic_api_key)
+    assert "sk-super-secret" not in str(settings.anthropic_api_key)
+
+
+def test_active_llm_config_defaults_to_anthropic(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_MODEL_ID", "claude-custom")
+    monkeypatch.setenv("ANTHROPIC_INPUT_PRICE_PER_MTOK", "4.0")
+    monkeypatch.setenv("ANTHROPIC_OUTPUT_PRICE_PER_MTOK", "20.0")
+    get_settings.cache_clear()
+
+    assert active_llm_config() == ActiveLLM("anthropic", "claude-custom", 4.0, 20.0)
+
+
+def test_active_llm_config_bedrock_when_selected(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "bedrock")
+    monkeypatch.setenv("BEDROCK_MODEL_ID", "bedrock-custom")
+    monkeypatch.setenv("BEDROCK_INPUT_PRICE_PER_MTOK", "1.0")
+    monkeypatch.setenv("BEDROCK_OUTPUT_PRICE_PER_MTOK", "5.0")
+    get_settings.cache_clear()
+
+    assert active_llm_config() == ActiveLLM("bedrock", "bedrock-custom", 1.0, 5.0)

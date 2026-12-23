@@ -53,6 +53,9 @@ CREATE_ESCALATIONS = """
 # input_tokens/output_tokens/estimated_cost_usd are nullable -- meaning
 # "unknown", never 0. Prices are stored per row, not looked up from current
 # settings, so a later price change never rewrites the cost of past rows.
+# provider/model_id are nullable so rows written before they existed stay
+# valid; every row persist_node writes now fills both from the active
+# provider pairing (see src/config.py's active_llm_config).
 CREATE_LLM_CALLS = """
     CREATE TABLE IF NOT EXISTS llm_calls (
         id                     INTEGER PRIMARY KEY,
@@ -68,6 +71,8 @@ CREATE_LLM_CALLS = """
         input_price_per_mtok   REAL    NOT NULL,
         output_price_per_mtok  REAL    NOT NULL,
         estimated_cost_usd     REAL,
+        provider               TEXT,
+        model_id               TEXT,
         created_at             TEXT    NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
 """
@@ -88,8 +93,9 @@ def record_llm_calls(conn, rows):
     Each row is a tuple in this column order: run_id, product_id,
     observed_at, call, attempt, input_tokens, output_tokens, outcome,
     request_id, input_price_per_mtok, output_price_per_mtok,
-    estimated_cost_usd. id and created_at are filled by SQLite. None for
-    input_tokens, output_tokens or estimated_cost_usd means unknown, never 0.
+    estimated_cost_usd, provider, model_id. id and created_at are filled by
+    SQLite. None for input_tokens, output_tokens or estimated_cost_usd means
+    unknown, never 0.
 
     rows is empty when no LLM call was made (e.g. the direct path): this
     returns without touching the DB. Otherwise all rows insert in one
@@ -104,8 +110,8 @@ def record_llm_calls(conn, rows):
             INSERT INTO llm_calls
                 (run_id, product_id, observed_at, call, attempt, input_tokens,
                  output_tokens, outcome, request_id, input_price_per_mtok,
-                 output_price_per_mtok, estimated_cost_usd)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 output_price_per_mtok, estimated_cost_usd, provider, model_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             rows,
         )

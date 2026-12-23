@@ -31,17 +31,20 @@ stream, or anything else -- carries that limit automatically; no caller
 passes it.
 """
 
+import os
 import sqlite3
 import time
 from functools import lru_cache
 
+import anthropic
 from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
+from langchain_anthropic import ChatAnthropic
 from langchain_aws import ChatBedrockConverse
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.graph import END, START, StateGraph
 
 from src import staging
-from src.config import bedrock_client_config, get_settings
+from src.config import active_llm_config, bedrock_client_config, get_settings
 from src.cost import estimate_cost_usd
 from src.llm_schemas import CapExceededBrief, MarketMoveBrief, StepDecision
 from src.logs import log_event, logged_node
@@ -74,47 +77,146 @@ from src.state import PipelineState
 # ---------- LLM ----------
 
 
+def _build_chat_model():
+    """Build the chat model for Settings' active provider (bedrock or
+    anthropic), with the same max_tokens/timeouts regardless of which one --
+    only the model id, client class and prices change.
+
+    temperature=0 is NOT passed to ChatAnthropic: claude-sonnet-5-5 (the
+    anthropic default model, and the whole Fable-class family) rejects any
+    non-default temperature with a ValueError raised from inside .invoke()
+    -- confirmed by a test that builds a real client against this model and
+    calls it. Bedrock's ChatBedrockConverse keeps temperature=0 unchanged.
+
+    Selecting anthropic without anthropic_api_key configured raises a clear
+    ValueError here, at build time, rather than earlier: Settings validates
+    at startup regardless of which provider a later run actually selects,
+    so the key's absence only matters once something tries to build the
+    anthropic client.
+
+    max_retries=0 on ChatAnthropic: the Anthropic SDK retries 2 attempts by
+    default (its own client-level policy, separate from ours), which would
+    stack with invoke_with_retries' MAX_ATTEMPTS the same way botocore's own
+    retries would (see bedrock_client_config); disabling it keeps
+    invoke_with_retries the only retry layer for either provider. The key is
+    passed explicitly from Settings, so the SDK never falls back to reading
+    ANTHROPIC_API_KEY from the environment itself.
+    """
+    settings = get_settings()
+    active = active_llm_config()
+    if active.provider == "anthropic":
+        # langfuse/langfuse#18978: the anthropic SDK emits its own
+        # OpenTelemetry span on top of LangChain's callback-based generation
+        # span, double-recording every call in Langfuse; confirmed fixed by
+        # disabling the SDK's own otel instrumentation. setdefault, not
+        # setenv: the SDK reads this from the environment itself, and
+        # Settings loading ANTHROPIC_OPEN_TELEMETRY from .env (if ever
+        # added) would never reach os.environ -- pydantic Settings keeps
+        # .env values to itself -- so this must set the environment
+        # variable directly; setdefault still leaves an operator's own
+        # already-exported value untouched.
+        os.environ.setdefault("ANTHROPIC_OPEN_TELEMETRY", "false")
+        if (
+            settings.anthropic_api_key is None
+            or not settings.anthropic_api_key.get_secret_value()
+        ):
+            raise ValueError(
+                "llm_provider is 'anthropic' but anthropic_api_key is not "
+                "set; set ANTHROPIC_API_KEY to use the Anthropic provider."
+            )
+        # model/max_tokens are the field names; model_name/max_tokens_to_sample
+        # are their aliases (same as timeout for default_request_timeout,
+        # api_key for anthropic_api_key). Without the pydantic mypy plugin,
+        # mypy's synthesized constructor only recognizes a field's alias as
+        # a keyword when the field has one -- hence the alias spelling here.
+        return ChatAnthropic(
+            model_name=active.model_id,
+            max_tokens_to_sample=settings.bedrock_max_tokens,
+            # httpx2.Timeout requires either one default value or all four
+            # phases set explicitly; connect/pool reuse bedrock_connect_timeout
+            # (acquiring the connection), read/write reuse bedrock_read_timeout
+            # (ongoing I/O once connected) -- the closest match to botocore's
+            # two-knob connect/read split.
+            timeout=anthropic.Timeout(
+                connect=settings.bedrock_connect_timeout,
+                read=settings.bedrock_read_timeout,
+                write=settings.bedrock_read_timeout,
+                pool=settings.bedrock_connect_timeout,
+            ),
+            max_retries=0,
+            api_key=settings.anthropic_api_key.get_secret_value(),
+            stop=None,
+        )
+    return ChatBedrockConverse(
+        model=active.model_id,
+        region_name=settings.bedrock_region,
+        temperature=0,
+        config=bedrock_client_config(),
+        max_tokens=settings.bedrock_max_tokens,
+    )
+
+
+def _with_structured_output(model, schema_cls):
+    """Wrap model with with_structured_output(schema_cls, include_raw=True),
+    using method="json_schema" only when the active provider is anthropic.
+
+    langchain-anthropic's default method ("function_calling") forces a tool
+    call; claude-sonnet-5-5 (and the whole Fable-class family) doesn't
+    support forcing tool choice, so langchain-anthropic silently falls back
+    to an unforced call that raises OutputParserException if the model
+    doesn't happen to call the tool anyway -- confirmed by the UserWarning
+    raised from inside .invoke() against a real client in testing.
+    method="json_schema" uses Claude's native structured-output feature
+    instead, which has no such restriction. ChatBedrockConverse's
+    with_structured_output has no method parameter at all, so the bedrock
+    branch below is unchanged from before this helper existed.
+
+    Numeric/length constraints on schema_cls's fields (gt/lt, min_length/
+    max_length) are NOT sent as enforced JSON Schema constraints under
+    json_schema: anthropic.transform_schema strips exclusiveMinimum/
+    exclusiveMaximum/minLength/maxLength and appends them as plain text
+    inside each field's description instead (confirmed by inspecting the
+    output_config.format this produces for StepDecision) -- weaker than
+    function_calling's tool schema, which keeps them as real constraints.
+    Pydantic still enforces them locally once a response comes back:
+    PydanticOutputParser.parse raises on a violation, caught by
+    with_structured_output's own with_fallbacks and returned as
+    parsing_error, which invoke_with_retries already treats as
+    invalid_output and retries -- the same path as any other schema
+    failure, unchanged by this method switch.
+
+    include_raw=True wraps raw identically either way (RunnableMap(raw=llm)
+    | parser_with_fallback, per with_structured_output's source): only the
+    llm binding and output_parser vary by method, so _extract_usage's
+    reliance on raw.usage_metadata/response_metadata is unaffected.
+    """
+    if active_llm_config().provider == "anthropic":
+        return model.with_structured_output(
+            schema_cls, include_raw=True, method="json_schema"
+        )
+    return model.with_structured_output(schema_cls, include_raw=True)
+
+
 @lru_cache(maxsize=1)
 def get_step_llm():
     """Return the step-size model, created on first use and reused afterwards.
 
-    Created lazily so importing this module needs no AWS credentials, which
-    keeps tests and CI independent of AWS.
+    Created lazily so importing this module needs no AWS/Anthropic
+    credentials, which keeps tests and CI independent of either provider.
     """
-    llm = ChatBedrockConverse(
-        model=get_settings().bedrock_model_id,
-        region_name=get_settings().bedrock_region,
-        temperature=0,
-        config=bedrock_client_config(),
-        max_tokens=get_settings().bedrock_max_tokens,
-    )
-    return llm.with_structured_output(StepDecision, include_raw=True)
+    return _with_structured_output(_build_chat_model(), StepDecision)
 
 
 @lru_cache(maxsize=1)
 def get_cap_brief_llm():
     """Return the cap-exceeded brief model, created on first use and reused afterwards."""
-    llm = ChatBedrockConverse(
-        model=get_settings().bedrock_model_id,
-        region_name=get_settings().bedrock_region,
-        temperature=0,
-        config=bedrock_client_config(),
-        max_tokens=get_settings().bedrock_max_tokens,
-    )
-    return llm.with_structured_output(CapExceededBrief, include_raw=True)
+    return _with_structured_output(_build_chat_model(), CapExceededBrief)
 
 
 @lru_cache(maxsize=1)
 def get_market_brief_llm():
     """Return the market-move brief model, created on first use and reused afterwards."""
-    llm = ChatBedrockConverse(
-        model=get_settings().bedrock_model_id,
-        region_name=get_settings().bedrock_region,
-        temperature=0,
-        config=bedrock_client_config(),
-        max_tokens=get_settings().bedrock_max_tokens,
-    )
-    return llm.with_structured_output(MarketMoveBrief, include_raw=True)
+    return _with_structured_output(_build_chat_model(), MarketMoveBrief)
 
 
 @lru_cache(maxsize=1)
@@ -209,18 +311,49 @@ RETRYABLE_CODES = {
     "ModelNotReadyException",
 }
 
+# Anthropic SDK exception classes that are transient and worth retrying.
+# Allowlist on purpose, same reasoning as RETRYABLE_CODES: anything not an
+# instance of one of these (BadRequestError, AuthenticationError,
+# PermissionDeniedError, NotFoundError, ...) is treated as permanent and
+# escalates immediately. anthropic.InternalServerError alone covers every
+# 5xx the SDK defines (InternalServerError itself, HTTPNotImplementedError,
+# ServiceUnavailableError, GatewayTimeoutError, and OverloadedError/529 --
+# all its subclasses), so one isinstance check covers "overloaded, 5xx
+# server errors" as one allowlist entry. anthropic.APIConnectionError
+# covers both connection errors and APITimeoutError (its subclass).
+# langchain-anthropic re-raises these as its own ChatAnthropic*/Anthropic*
+# wrapped subclasses (e.g. AnthropicRateLimitError(anthropic.RateLimitError,
+# ModelRateLimitError)), but each wrapped class still inherits from the raw
+# anthropic.* class it wraps, so isinstance checks against the raw classes
+# below match correctly either way.
+ANTHROPIC_RETRYABLE_EXCEPTIONS = (
+    anthropic.RateLimitError,
+    anthropic.InternalServerError,
+    anthropic.RequestTimeoutError,
+    anthropic.APIConnectionError,
+)
+
 
 def _extract_usage(raw):
     """Return (input_tokens, output_tokens, request_id) from a raw AIMessage.
 
-    Each is None when raw itself, usage_metadata, or the nested RequestId is
-    missing -- never 0, since 0 would claim a known value.
+    Each is None when raw itself, usage_metadata, or the id is missing --
+    never 0, since 0 would claim a known value. request_id comes from
+    whichever provider produced raw: Bedrock nests it at
+    response_metadata["ResponseMetadata"]["RequestId"]; Anthropic flattens
+    it at response_metadata["id"] (its own message id, e.g. "msg_...") --
+    confirmed by tracing langchain_core's _generate_with_cache, which merges
+    ChatResult.llm_output (the raw Anthropic response dump, including "id")
+    into the message's response_metadata. The two never collide: Bedrock's
+    response_metadata has no top-level "id" key of its own.
     """
     usage = getattr(raw, "usage_metadata", None)
     input_tokens = usage.get("input_tokens") if usage else None
     output_tokens = usage.get("output_tokens") if usage else None
     response_metadata = getattr(raw, "response_metadata", None) or {}
-    request_id = response_metadata.get("ResponseMetadata", {}).get("RequestId")
+    request_id = response_metadata.get("ResponseMetadata", {}).get(
+        "RequestId"
+    ) or response_metadata.get("id")
     return input_tokens, output_tokens, request_id
 
 
@@ -228,10 +361,13 @@ def invoke_with_retries(llm, messages, run_id=None, product_id=None):
     """Call llm.invoke(messages) with retries, schema-agnostic (reusable by escalation briefs).
 
     Retries up to MAX_ATTEMPTS times on: a retryable ClientError code
-    (RETRYABLE_CODES), a connection/read-timeout error, or invalid output
-    (a schema failure or a missing parsed result), backing off
-    (BACKOFF_SECONDS) between attempts except after the last one. A
-    non-retryable ClientError code stops immediately instead of retrying.
+    (RETRYABLE_CODES), a retryable anthropic SDK exception
+    (ANTHROPIC_RETRYABLE_EXCEPTIONS), a connection/read-timeout error, or
+    invalid output (a schema failure or a missing parsed result), backing
+    off (BACKOFF_SECONDS) between attempts except after the last one. A
+    non-retryable ClientError code or anthropic exception stops immediately
+    instead of retrying; the two providers' errors never behave differently
+    from each other beyond that classification.
 
     Every attempt that gets an answer (success, a schema failure, or a
     missing parsed result) adds one record to llm_usage before the error is
@@ -290,6 +426,12 @@ def invoke_with_retries(llm, messages, run_id=None, product_id=None):
         except (EndpointConnectionError, ReadTimeoutError) as e:
             llm_errors.append(type(e).__name__)
             error_codes.append(type(e).__name__)
+        except anthropic.APIError as e:
+            code = type(e).__name__
+            llm_errors.append(code)
+            error_codes.append(code)
+            if not isinstance(e, ANTHROPIC_RETRYABLE_EXCEPTIONS):
+                break
 
         if attempt < MAX_ATTEMPTS - 1:
             log_event(
@@ -947,15 +1089,20 @@ def reason_node(state: PipelineState) -> dict:
     return {"reason": text}
 
 
-def _llm_call_rows(state, input_price, output_price) -> list[tuple]:
+def _llm_call_rows(state, provider, model_id, input_price, output_price) -> list[tuple]:
     """Build one llm_calls row (staging.record_llm_calls' tuple order) per
     llm_usage record in state: run_id, product_id, observed_key, call,
     attempt, input_tokens, output_tokens, outcome, request_id, input_price,
-    output_price, cost.
+    output_price, cost, provider, model_id.
 
-    cost is None when either token count is None (unknown stays unknown,
-    never priced as 0). Pure: input_price/output_price are passed in, never
-    read from settings, so this has no AWS/env dependency of its own.
+    cost is computed from input_price/output_price -- the same two prices
+    stored on the row -- so a row's cost always matches the prices it
+    carries. cost is None when either token count is None (unknown stays
+    unknown, never priced as 0). Pure: provider/model_id/input_price/
+    output_price are all passed in, never read from settings, so this has
+    no AWS/Anthropic/env dependency of its own; the caller (persist_node)
+    is what ties them to the active provider pairing, so model and price
+    can never mismatch.
     """
     rows = []
     for record in state.get("llm_usage", []):
@@ -982,6 +1129,8 @@ def _llm_call_rows(state, input_price, output_price) -> list[tuple]:
                 input_price,
                 output_price,
                 cost,
+                provider,
+                model_id,
             )
         )
     return rows
@@ -1017,10 +1166,11 @@ def persist_node(state: PipelineState) -> dict:
     Right after record_decision (on this main path only -- the conflict and
     held paths above never make an LLM call, so there is no llm_usage to
     write there), every record in state's llm_usage is written to
-    llm_calls via _llm_call_rows, priced at the current
-    bedrock_input_price_per_mtok/bedrock_output_price_per_mtok settings.
-    When llm_usage is absent or empty (no LLM call this run), this writes
-    nothing.
+    llm_calls via _llm_call_rows, tagged with the active provider's name,
+    model_id and both prices (active_llm_config) -- never the bedrock_*
+    settings directly, so a run made under one provider is never priced
+    or labelled as the other. When llm_usage is absent or empty (no LLM
+    call this run), this writes nothing.
     """
     conn = get_connection()
     inputs = {
@@ -1077,12 +1227,15 @@ def persist_node(state: PipelineState) -> dict:
         inputs,
     )
 
+    active = active_llm_config()
     staging.record_llm_calls(
         conn,
         _llm_call_rows(
             state,
-            get_settings().bedrock_input_price_per_mtok,
-            get_settings().bedrock_output_price_per_mtok,
+            active.provider,
+            active.model_id,
+            active.input_price_per_mtok,
+            active.output_price_per_mtok,
         ),
     )
 
