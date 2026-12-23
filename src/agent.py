@@ -156,6 +156,47 @@ def _build_chat_model():
     )
 
 
+def _with_structured_output(model, schema_cls):
+    """Wrap model with with_structured_output(schema_cls, include_raw=True),
+    using method="json_schema" only when the active provider is anthropic.
+
+    langchain-anthropic's default method ("function_calling") forces a tool
+    call; claude-sonnet-5-5 (and the whole Fable-class family) doesn't
+    support forcing tool choice, so langchain-anthropic silently falls back
+    to an unforced call that raises OutputParserException if the model
+    doesn't happen to call the tool anyway -- confirmed by the UserWarning
+    raised from inside .invoke() against a real client in testing.
+    method="json_schema" uses Claude's native structured-output feature
+    instead, which has no such restriction. ChatBedrockConverse's
+    with_structured_output has no method parameter at all, so the bedrock
+    branch below is unchanged from before this helper existed.
+
+    Numeric/length constraints on schema_cls's fields (gt/lt, min_length/
+    max_length) are NOT sent as enforced JSON Schema constraints under
+    json_schema: anthropic.transform_schema strips exclusiveMinimum/
+    exclusiveMaximum/minLength/maxLength and appends them as plain text
+    inside each field's description instead (confirmed by inspecting the
+    output_config.format this produces for StepDecision) -- weaker than
+    function_calling's tool schema, which keeps them as real constraints.
+    Pydantic still enforces them locally once a response comes back:
+    PydanticOutputParser.parse raises on a violation, caught by
+    with_structured_output's own with_fallbacks and returned as
+    parsing_error, which invoke_with_retries already treats as
+    invalid_output and retries -- the same path as any other schema
+    failure, unchanged by this method switch.
+
+    include_raw=True wraps raw identically either way (RunnableMap(raw=llm)
+    | parser_with_fallback, per with_structured_output's source): only the
+    llm binding and output_parser vary by method, so _extract_usage's
+    reliance on raw.usage_metadata/response_metadata is unaffected.
+    """
+    if active_llm_config().provider == "anthropic":
+        return model.with_structured_output(
+            schema_cls, include_raw=True, method="json_schema"
+        )
+    return model.with_structured_output(schema_cls, include_raw=True)
+
+
 @lru_cache(maxsize=1)
 def get_step_llm():
     """Return the step-size model, created on first use and reused afterwards.
@@ -163,21 +204,19 @@ def get_step_llm():
     Created lazily so importing this module needs no AWS/Anthropic
     credentials, which keeps tests and CI independent of either provider.
     """
-    return _build_chat_model().with_structured_output(StepDecision, include_raw=True)
+    return _with_structured_output(_build_chat_model(), StepDecision)
 
 
 @lru_cache(maxsize=1)
 def get_cap_brief_llm():
     """Return the cap-exceeded brief model, created on first use and reused afterwards."""
-    return _build_chat_model().with_structured_output(
-        CapExceededBrief, include_raw=True
-    )
+    return _with_structured_output(_build_chat_model(), CapExceededBrief)
 
 
 @lru_cache(maxsize=1)
 def get_market_brief_llm():
     """Return the market-move brief model, created on first use and reused afterwards."""
-    return _build_chat_model().with_structured_output(MarketMoveBrief, include_raw=True)
+    return _with_structured_output(_build_chat_model(), MarketMoveBrief)
 
 
 @lru_cache(maxsize=1)

@@ -423,6 +423,148 @@ def test_get_step_llm_builds_from_the_active_provider(monkeypatch):
     assert wrapped is get_step_llm()  # cached: same object on a second call
 
 
+class _RecordingModel:
+    """Fake chat model standing in for _build_chat_model()'s result: records
+    the schema and kwargs with_structured_output was called with, instead
+    of building a real (network-capable) structured-output runnable.
+    """
+
+    def __init__(self):
+        self.calls = []
+
+    def with_structured_output(self, schema, **kwargs):
+        self.calls.append((schema, kwargs))
+        return "sentinel"
+
+
+@pytest.mark.parametrize(
+    ("getter_name", "schema_cls"),
+    [
+        ("get_step_llm", StepDecision),
+        ("get_cap_brief_llm", CapExceededBrief),
+        ("get_market_brief_llm", MarketMoveBrief),
+    ],
+)
+def test_each_getter_uses_json_schema_method_on_anthropic(
+    monkeypatch, getter_name, schema_cls
+):
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-key")
+    get_settings.cache_clear()
+    model = _RecordingModel()
+    monkeypatch.setattr("src.agent._build_chat_model", lambda: model)
+
+    getter = {
+        "get_step_llm": get_step_llm,
+        "get_cap_brief_llm": get_cap_brief_llm,
+        "get_market_brief_llm": get_market_brief_llm,
+    }[getter_name]
+    result = getter()
+
+    assert result == "sentinel"
+    schema, kwargs = model.calls[0]
+    assert schema is schema_cls
+    assert kwargs == {"include_raw": True, "method": "json_schema"}
+
+
+@pytest.mark.parametrize(
+    ("getter_name", "schema_cls"),
+    [
+        ("get_step_llm", StepDecision),
+        ("get_cap_brief_llm", CapExceededBrief),
+        ("get_market_brief_llm", MarketMoveBrief),
+    ],
+)
+def test_each_getter_passes_no_method_on_bedrock(monkeypatch, getter_name, schema_cls):
+    # LLM_PROVIDER defaults to bedrock via conftest's autouse pin; no env
+    # changes needed here.
+    model = _RecordingModel()
+    monkeypatch.setattr("src.agent._build_chat_model", lambda: model)
+
+    getter = {
+        "get_step_llm": get_step_llm,
+        "get_cap_brief_llm": get_cap_brief_llm,
+        "get_market_brief_llm": get_market_brief_llm,
+    }[getter_name]
+    result = getter()
+
+    assert result == "sentinel"
+    schema, kwargs = model.calls[0]
+    assert schema is schema_cls
+    assert kwargs == {"include_raw": True}
+
+
+def test_with_structured_output_drops_numeric_constraints_under_json_schema():
+    # Documents the real tradeoff _with_structured_output's docstring
+    # describes: json_schema's wire format keeps step_pct's bounds only as
+    # description text, not as enforced exclusiveMinimum/exclusiveMaximum --
+    # unlike function_calling's tool schema, which keeps them as real
+    # constraints. Guards against a future langchain-anthropic/anthropic
+    # upgrade silently changing this tradeoff without anyone noticing.
+    from langchain_anthropic.chat_models import (
+        _convert_to_anthropic_output_config_format,
+        convert_to_anthropic_tool,
+    )
+
+    tool_schema = convert_to_anthropic_tool(StepDecision)
+    step_pct_tool_props = tool_schema["input_schema"]["properties"]["step_pct"]
+    assert step_pct_tool_props["exclusiveMinimum"] == 0
+    assert step_pct_tool_props["exclusiveMaximum"] == 0.05
+
+    output_format = _convert_to_anthropic_output_config_format(StepDecision)
+    step_pct_json_schema_props = output_format["schema"]["properties"]["step_pct"]
+    assert "exclusiveMinimum" not in step_pct_json_schema_props
+    assert "exclusiveMaximum" not in step_pct_json_schema_props
+    assert "0" in step_pct_json_schema_props["description"]
+    assert "0.05" in step_pct_json_schema_props["description"]
+
+
+def test_json_schema_structured_output_treats_constraint_violation_as_invalid_output(
+    monkeypatch,
+):
+    # Builds the REAL with_structured_output(method="json_schema") runnable
+    # against a real ChatAnthropic instance -- only ChatAnthropic._generate
+    # is patched, so no network call happens, but with_fallbacks,
+    # PydanticOutputParser and the include_raw wrapping are all exercised
+    # as they run in production. step_pct's bounds (0, 0.05) are exactly
+    # the constraint test_with_structured_output_drops_numeric_constraints_
+    # under_json_schema above shows is no longer sent to the API as an
+    # enforced field -- this proves that weaker wire-level enforcement
+    # doesn't weaken what invoke_with_retries actually accepts: a violating
+    # first response is still caught locally and retried like any other
+    # schema failure.
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    responses = iter(
+        [
+            AIMessage(content='{"step_pct": 0.5, "rationale": "too big"}'),
+            AIMessage(content='{"step_pct": 0.03, "rationale": "fine"}'),
+        ]
+    )
+
+    def _fake_generate(self, messages, stop=None, run_manager=None, **kwargs):
+        return ChatResult(generations=[ChatGeneration(message=next(responses))])
+
+    monkeypatch.setattr(ChatAnthropic, "_generate", _fake_generate)
+    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+
+    model = ChatAnthropic(
+        model_name="claude-sonnet-5-5", api_key="sk-test", max_retries=0
+    )
+    runnable = model.with_structured_output(
+        StepDecision, include_raw=True, method="json_schema"
+    )
+
+    parsed, errors, attempts, usage = invoke_with_retries(runnable, [])
+
+    assert parsed.step_pct == 0.03
+    assert attempts == 2
+    assert len(errors) == 1
+    assert usage[0]["outcome"] == "invalid_output"
+    assert usage[1]["outcome"] == "ok"
+
+
 class _AlwaysRateLimitedHandler(http.server.BaseHTTPRequestHandler):
     """A local stand-in for api.anthropic.com that always answers 429.
 
