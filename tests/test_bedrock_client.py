@@ -87,7 +87,7 @@ def _underlying_chat_model(structured_llm):
 
 # --- a: the shared config caps botocore's own retries at 1 ---
 def test_bedrock_client_config_sends_exactly_one_request_per_invoke(throttling_stub):
-    client = boto3.client(
+    client = boto3.Session().client(
         "bedrock-runtime",
         region_name="us-east-1",
         endpoint_url=throttling_stub,

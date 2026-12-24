@@ -30,7 +30,5 @@ jobs:
         run: uv run pre-commit run --all-files --show-diff-on-failure
       - name: Run tests with coverage
         run: uv run pytest --cov
-      # Accepted risk: orjson 3.13.0 has no fixed release. Remove these
-      # ignores once one exists. Must be reviewed before any deployment.
       - name: Audit dependencies for vulnerabilities
-        run: uv run pip-audit --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404 --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
+        run: uv run pip-audit
