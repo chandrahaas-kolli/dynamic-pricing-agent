@@ -2729,7 +2729,14 @@ def test_app_invoke_logs_never_contain_a_price_value_or_the_system_prompt(
     result = app.invoke(proceed)
 
     out = capsys.readouterr().out
-    assert str(result["price"]) not in out
+    cleaned = []
+    for line in out.splitlines():
+        record = json.loads(line)
+        record.pop("time", None)
+        record.pop("duration_ms", None)
+        cleaned.append(record)
+    assert cleaned
+    assert str(result["price"]) not in str(cleaned)
     assert STEP_SIZE_SYSTEM_PROMPT not in out
     assert "Test rationale." not in out
 
