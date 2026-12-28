@@ -26,6 +26,7 @@ from src.agent import (
     _cap_brief,
     _llm_call_rows,
     _market_brief,
+    _usage_writer,
     analyze_position_node,
     app,
     apply_dominance_clamp_node,
@@ -922,6 +923,7 @@ def test_escalate_node_competitor_move_double_trigger():
     state = {
         "run_id": "r1",
         "product_id": "g4",
+        "observed_key": "2018-09-01T10:00:00Z",
         "escalation_cause": "competitor_move",
         "triggered": [
             {
@@ -950,6 +952,7 @@ def _cap_escalation_state(**overrides):
     state = {
         "run_id": "r1",
         "product_id": "g4",
+        "observed_key": "2018-09-01T10:00:00Z",
         "escalation_cause": "cap_exceeded",
         "target_price": 40,
         "target_label": "high",
@@ -1115,6 +1118,7 @@ def test_escalate_node_competitor_move_double_trigger_brief_filled():
     state = {
         "run_id": "r1",
         "product_id": "g4",
+        "observed_key": "2018-09-01T10:00:00Z",
         "escalation_cause": "competitor_move",
         "triggered": [
             {
@@ -1487,6 +1491,7 @@ def _llm_state(**overrides):
     state = {
         "run_id": "r1",
         "product_id": "g4",
+        "observed_key": "2018-09-01T10:00:00Z",
         "current_price": 90,
         "target_price": 96,
         "anchor": 92,
@@ -1665,6 +1670,128 @@ def test_llm_step_size_node_budget_exhausted_escalates_without_calling_llm(
     assert budget_lines[0]["call"] == "step"
 
 
+# --- immediate per-attempt usage writes (on_usage), and what survives a crash ---
+def test_llm_step_size_node_crash_on_attempt_two_keeps_attempt_one_row(
+    monkeypatch, _mock_staging_db
+):
+    # Attempt 1 answers with invalid output and gets its row written
+    # immediately; attempt 2 then crashes outright (not a retryable LLM
+    # error, so invoke_with_retries never catches it). Only attempt 1's
+    # row should exist afterward -- this is the behavior the immediate
+    # write is for: a crash mid-run must not lose a paid attempt's cost.
+    conn = _mock_staging_db
+    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    fake = _FakeStepLLM(
+        [
+            {
+                "parsed": None,
+                "parsing_error": ValueError("bad output"),
+                "raw": _raw(input_tokens=10, output_tokens=2, request_id="req-1"),
+            },
+            RuntimeError("simulated crash"),
+        ]
+    )
+    monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
+
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        llm_step_size_node(_llm_state())
+
+    rows = conn.execute("SELECT call, attempt, outcome FROM llm_calls").fetchall()
+    assert rows == [("step", 1, "invalid_output")]
+
+
+def test_persist_node_crash_after_successful_step_call_keeps_cost_row(
+    monkeypatch, _mock_staging_db
+):
+    # The step call already wrote its cost row (on_usage) before persist_node
+    # ever ran. If persist_node itself then crashes, that earlier row must
+    # still be there, even though no decision was ever saved.
+    conn = _mock_staging_db
+    fake = _FakeStepLLM(
+        {
+            "parsed": StepDecision(step_pct=0.02, rationale="x"),
+            "parsing_error": None,
+            "raw": _raw(input_tokens=10, output_tokens=2, request_id="req-1"),
+        }
+    )
+    monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
+    llm_result = llm_step_size_node(_llm_state())
+    assert conn.execute("SELECT COUNT(*) FROM llm_calls").fetchone()[0] == 1
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("simulated crash")
+
+    monkeypatch.setattr("src.agent.staging.record_decision", crash)
+
+    state = {
+        "product_id": "g4",
+        "observed_at": "2018-09-01T10:00:00Z",
+        "observed_key": "2018-09-01T10:00:00Z",
+        "observed_date": datetime(2018, 9, 1, 10, 0, tzinfo=UTC),
+        "comp_prices": [80, 40, 35],
+        "comp_ratings": [4.5, 4.0, 3.8],
+        "our_rating": 4.0,
+        "price": 93.84,
+        "current_price": 90,
+        "anchor": 92,
+        "action": "proceed",
+        "reason": "Priced at 93.84.",
+        **llm_result,
+    }
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        persist_node(state)
+
+    assert conn.execute("SELECT COUNT(*) FROM llm_calls").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 0
+
+
+def test_app_invoke_cost_save_failure_stops_run_before_persist(
+    monkeypatch, _mock_staging_db
+):
+    # If writing a cost row itself fails, the run must stop right there:
+    # the error propagates out of the graph, the LLM is never retried
+    # because of it, and nothing for this observation reaches persist_node.
+    conn = _mock_staging_db
+    fake = _FakeStepLLM(_step_decision_result())
+    monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr("src.agent.staging.record_llm_calls", crash)
+
+    with pytest.raises(RuntimeError, match="db down"):
+        app.invoke(_llm_proceed_state())
+
+    assert fake.call_count == 1
+    assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 0
+
+
+def test_app_invoke_step_invalid_then_ok_writes_exactly_two_llm_calls_rows(
+    monkeypatch, _mock_staging_db
+):
+    conn = _mock_staging_db
+    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    fake = _FakeStepLLM(
+        [
+            {
+                "parsed": None,
+                "parsing_error": ValueError("bad output"),
+                "raw": _raw(input_tokens=10, output_tokens=2, request_id="req-1"),
+            },
+            _step_decision_result(),
+        ]
+    )
+    monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
+
+    app.invoke(_llm_proceed_state())
+
+    rows = conn.execute(
+        "SELECT call, attempt FROM llm_calls ORDER BY attempt"
+    ).fetchall()
+    assert rows == [("step", 1), ("step", 2)]
+
+
 def test_llm_step_size_node_human_text_upward(monkeypatch):
     fake = _FakeStepLLM(
         {
@@ -1795,6 +1922,7 @@ def _cap_brief_state(**overrides):
     state = {
         "run_id": "r1",
         "product_id": "g4",
+        "observed_key": "2018-09-01T10:00:00Z",
         "current_price": 90,
         "anchor": 90,
         "target_price": 120,
@@ -1886,11 +2014,31 @@ def test_cap_brief_human_message_contains_months_and_target_reason(monkeypatch):
     assert describe_target(state["target_source"], state["target_label"]) in human_text
 
 
+def test_cap_brief_records_llm_calls_row_tagged_cap_brief(
+    monkeypatch, _mock_staging_db
+):
+    conn = _mock_staging_db
+    fake = _FakeStepLLM(
+        {
+            "parsed": CapExceededBrief(
+                recommendation="multi_month_path", rationale="Gradual is safer."
+            ),
+            "parsing_error": None,
+            "raw": None,
+        }
+    )
+    monkeypatch.setattr("src.agent.get_cap_brief_llm", lambda: fake)
+    _cap_brief(_cap_brief_state())
+    row = conn.execute("SELECT call FROM llm_calls").fetchone()
+    assert row == ("cap_brief",)
+
+
 # --- _market_brief (get_market_brief_llm mocked; no test may call Bedrock) ---
 def _market_brief_state(**overrides):
     state = {
         "run_id": "r1",
         "product_id": "g4",
+        "observed_key": "2018-09-01T10:00:00Z",
         "comp_prices": [100, 55, 48],
         "prev_comp_prices": [74, 39.24, 50],
         "comp_ratings": [4.5, 4.0, 3.8],
@@ -1988,6 +2136,25 @@ def test_market_brief_human_message_contains_counts_and_flagged_line(monkeypatch
         "- Competitor 1: 74.00 -> 100.00 (+35.1%), rating 4.5 [moved 30%+]"
         in human_text
     )
+
+
+def test_market_brief_records_llm_calls_row_tagged_market_brief(
+    monkeypatch, _mock_staging_db
+):
+    conn = _mock_staging_db
+    fake = _FakeStepLLM(
+        {
+            "parsed": MarketMoveBrief(
+                likely_cause="market_shift", rationale="Both movers rose together."
+            ),
+            "parsing_error": None,
+            "raw": None,
+        }
+    )
+    monkeypatch.setattr("src.agent.get_market_brief_llm", lambda: fake)
+    _market_brief(_market_brief_state())
+    row = conn.execute("SELECT call FROM llm_calls").fetchone()
+    assert row == ("market_brief",)
 
 
 # --- app.invoke, graph-level ---
@@ -3652,7 +3819,13 @@ def test_persist_node_no_anchor_or_current_price_skips_monthly_state(_mock_stagi
     assert monthly_rows == 0
 
 
-def test_persist_node_priced_path_writes_llm_calls_rows_with_cost(_mock_staging_db):
+# persist_node does not write llm_calls: usage is persisted immediately per
+# attempt, by the on_usage callback invoke_with_retries calls (see
+# _usage_writer), so a decision can be recorded here with llm_usage already
+# in state and still leave llm_calls untouched.
+def test_persist_node_does_not_write_llm_calls_even_with_usage_in_state(
+    _mock_staging_db,
+):
     conn = _mock_staging_db
     state = {
         "run_id": "r1",
@@ -3674,17 +3847,9 @@ def test_persist_node_priced_path_writes_llm_calls_rows_with_cost(_mock_staging_
                 "attempt": 1,
                 "input_tokens": 1000,
                 "output_tokens": 200,
-                "outcome": "invalid_output",
-                "request_id": "req-1",
-            },
-            {
-                "call": "step",
-                "attempt": 2,
-                "input_tokens": 1200,
-                "output_tokens": 180,
                 "outcome": "ok",
-                "request_id": "req-2",
-            },
+                "request_id": "req-1",
+            }
         ],
     }
     result = persist_node(state)
@@ -3694,81 +3859,22 @@ def test_persist_node_priced_path_writes_llm_calls_rows_with_cost(_mock_staging_
         "SELECT outcome FROM decisions WHERE product_id = ?", ("g4",)
     ).fetchone()[0]
     assert outcome == "priced"
-
-    rows = conn.execute(
-        """
-        SELECT run_id, product_id, observed_at, call, attempt, input_tokens,
-               output_tokens, outcome, request_id, input_price_per_mtok,
-               output_price_per_mtok, estimated_cost_usd
-        FROM llm_calls
-        ORDER BY attempt
-        """
-    ).fetchall()
-    assert rows == [
-        (
-            "r1",
-            "g4",
-            "2018-09-01T10:00:00Z",
-            "step",
-            1,
-            1000,
-            200,
-            "invalid_output",
-            "req-1",
-            3.00,
-            15.00,
-            pytest.approx(0.006),
-        ),
-        (
-            "r1",
-            "g4",
-            "2018-09-01T10:00:00Z",
-            "step",
-            2,
-            1200,
-            180,
-            "ok",
-            "req-2",
-            3.00,
-            15.00,
-            pytest.approx(0.0063),
-        ),
-    ]
+    assert conn.execute("SELECT COUNT(*) FROM llm_calls").fetchone()[0] == 0
 
 
-def _priced_state_with_one_usage_record(**overrides):
-    state = {
-        "run_id": "r1",
-        "product_id": "g4",
-        "observed_at": "2018-09-01T10:00:00Z",
-        "observed_key": "2018-09-01T10:00:00Z",
-        "observed_date": datetime(2018, 9, 1, 10, 0, tzinfo=UTC),
-        "comp_prices": [80, 40, 35],
-        "comp_ratings": [4.5, 4.0, 3.8],
-        "our_rating": 4.0,
-        "price": 40.5,
-        "current_price": 39,
-        "anchor": 39,
-        "action": "proceed",
-        "reason": "Priced at 40.50.",
-        "llm_usage": [
-            {
-                "call": "step",
-                "attempt": 1,
-                "input_tokens": 1000,
-                "output_tokens": 200,
-                "outcome": "ok",
-                "request_id": "req-bedrock-1",
-            }
-        ],
-    }
-    state.update(overrides)
-    return state
-
-
-def test_persist_node_writes_provider_and_model_id_for_bedrock(_mock_staging_db):
+# --- _usage_writer: builds the on_usage callback that tags each attempt's
+# row with the active provider/model/prices and computes its cost ---
+def test_usage_writer_writes_provider_and_model_id_for_bedrock(_mock_staging_db):
     conn = _mock_staging_db
-    persist_node(_priced_state_with_one_usage_record())
+    state = {"run_id": "r1", "product_id": "g4", "observed_key": "2018-09-01T10:00:00Z"}
+    record = {
+        "attempt": 1,
+        "input_tokens": 1000,
+        "output_tokens": 200,
+        "request_id": "req-bedrock-1",
+        "outcome": "ok",
+    }
+    _usage_writer(state, "step")(record)
 
     row = conn.execute(
         "SELECT request_id, provider, model_id FROM llm_calls"
@@ -3776,7 +3882,7 @@ def test_persist_node_writes_provider_and_model_id_for_bedrock(_mock_staging_db)
     assert row == ("req-bedrock-1", "bedrock", get_settings().bedrock_model_id)
 
 
-def test_persist_node_writes_provider_and_model_id_for_anthropic(
+def test_usage_writer_writes_provider_and_model_id_for_anthropic(
     monkeypatch, _mock_staging_db
 ):
     conn = _mock_staging_db
@@ -3785,19 +3891,15 @@ def test_persist_node_writes_provider_and_model_id_for_anthropic(
     monkeypatch.setenv("ANTHROPIC_MODEL_ID", "claude-test-model")
     get_settings.cache_clear()
 
-    state = _priced_state_with_one_usage_record(
-        llm_usage=[
-            {
-                "call": "step",
-                "attempt": 1,
-                "input_tokens": 1000,
-                "output_tokens": 200,
-                "outcome": "ok",
-                "request_id": "msg_anthropic_1",
-            }
-        ]
-    )
-    persist_node(state)
+    state = {"run_id": "r1", "product_id": "g4", "observed_key": "2018-09-01T10:00:00Z"}
+    record = {
+        "attempt": 1,
+        "input_tokens": 1000,
+        "output_tokens": 200,
+        "request_id": "msg_anthropic_1",
+        "outcome": "ok",
+    }
+    _usage_writer(state, "step")(record)
 
     row = conn.execute(
         "SELECT request_id, provider, model_id, input_price_per_mtok, "
@@ -3806,64 +3908,40 @@ def test_persist_node_writes_provider_and_model_id_for_anthropic(
     assert row == ("msg_anthropic_1", "anthropic", "claude-test-model", 2.00, 10.00)
 
 
-def test_persist_node_llm_failed_escalation_saves_failed_attempt_rows(_mock_staging_db):
+def test_usage_writer_invalid_output_attempt_writes_row_with_cost(_mock_staging_db):
     conn = _mock_staging_db
-    state = {
-        "run_id": "r1",
-        "product_id": "g4",
-        "observed_at": "2018-09-01T10:00:00Z",
-        "observed_key": "2018-09-01T10:00:00Z",
-        "comp_prices": [80, 40, 35],
-        "comp_ratings": [4.5, 4.0, 3.8],
-        "our_rating": 4.0,
-        "escalation_cause": "llm_failed",
-        "tier": "medium",
-        "reason": "Escalated (medium): step-size model failed after 3 attempts (ThrottlingException).",
-        "llm_errors": ["ThrottlingException: failure"] * 3,
-        "llm_attempts": 3,
-        "llm_usage": [
-            {
-                "call": "step",
-                "attempt": 1,
-                "input_tokens": 100,
-                "output_tokens": 10,
-                "outcome": "invalid_output",
-                "request_id": "req-1",
-            },
-            {
-                "call": "step",
-                "attempt": 2,
-                "input_tokens": None,
-                "output_tokens": None,
-                "outcome": "invalid_output",
-                "request_id": None,
-            },
-            {
-                "call": "step",
-                "attempt": 3,
-                "input_tokens": 120,
-                "output_tokens": 15,
-                "outcome": "invalid_output",
-                "request_id": "req-3",
-            },
-        ],
+    state = {"run_id": "r1", "product_id": "g4", "observed_key": "2018-09-01T10:00:00Z"}
+    record = {
+        "attempt": 1,
+        "input_tokens": 100,
+        "output_tokens": 10,
+        "request_id": "req-1",
+        "outcome": "invalid_output",
     }
-    result = persist_node(state)
-    assert result == {}
+    _usage_writer(state, "step")(record)
 
-    outcome = conn.execute(
-        "SELECT outcome FROM decisions WHERE product_id = ?", ("g4",)
-    ).fetchone()[0]
-    assert outcome == "escalated"
+    row = conn.execute(
+        "SELECT call, attempt, outcome, estimated_cost_usd FROM llm_calls"
+    ).fetchone()
+    assert row == ("step", 1, "invalid_output", pytest.approx(0.00045))
 
-    rows = conn.execute(
-        "SELECT call, attempt, outcome, estimated_cost_usd FROM llm_calls ORDER BY attempt"
-    ).fetchall()
-    assert rows == [
-        ("step", 1, "invalid_output", pytest.approx(0.00045)),
-        ("step", 2, "invalid_output", None),
-        ("step", 3, "invalid_output", pytest.approx(0.000585)),
-    ]
+
+def test_usage_writer_none_tokens_writes_row_with_none_cost(_mock_staging_db):
+    conn = _mock_staging_db
+    state = {"run_id": "r1", "product_id": "g4", "observed_key": "2018-09-01T10:00:00Z"}
+    record = {
+        "attempt": 2,
+        "input_tokens": None,
+        "output_tokens": None,
+        "request_id": None,
+        "outcome": "invalid_output",
+    }
+    _usage_writer(state, "step")(record)
+
+    row = conn.execute(
+        "SELECT call, attempt, outcome, estimated_cost_usd FROM llm_calls"
+    ).fetchone()
+    assert row == ("step", 2, "invalid_output", None)
 
 
 # --- route_comp_move_check ---
