@@ -183,29 +183,31 @@ def record_decision(
     hash so a conflict can be explained without recomputing anything.
     (product_id, observed_at) is unique: inserting a duplicate raises
     sqlite3.IntegrityError.
+
+    Does not commit. The caller must run this inside `with conn:`.
     """
     brief_json = json.dumps(brief) if brief is not None else None
     inputs_json = json.dumps(inputs)
-    with conn:
-        conn.execute(
-            """
-            INSERT INTO decisions
-                (product_id, observed_at, outcome, price, escalation_cause, tier, reason, brief, input_hash, inputs)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                product_id,
-                observed_at,
-                outcome,
-                price,
-                escalation_cause,
-                tier,
-                reason,
-                brief_json,
-                input_hash,
-                inputs_json,
-            ),
-        )
+
+    conn.execute(
+        """
+        INSERT INTO decisions
+            (product_id, observed_at, outcome, price, escalation_cause, tier, reason, brief, input_hash, inputs)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            product_id,
+            observed_at,
+            outcome,
+            price,
+            escalation_cause,
+            tier,
+            reason,
+            brief_json,
+            input_hash,
+            inputs_json,
+        ),
+    )
 
 
 def find_decision(conn, product_id, observed_at):
@@ -242,18 +244,20 @@ def upsert_monthly_state(conn, product_id, month, anchor_price, current_price):
 
     anchor_price is frozen for the month once set: on conflict, only
     current_price is updated.
+
+    Does not commit. The caller must run this inside `with conn:`.
     """
-    with conn:
-        conn.execute(
-            """
-            INSERT INTO monthly_state
-                (product_id, month, anchor_price, current_price)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT (product_id, month) DO UPDATE SET
-                current_price = excluded.current_price
-            """,
-            (product_id, month, anchor_price, current_price),
-        )
+
+    conn.execute(
+        """
+        INSERT INTO monthly_state
+            (product_id, month, anchor_price, current_price)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT (product_id, month) DO UPDATE SET
+            current_price = excluded.current_price
+        """,
+        (product_id, month, anchor_price, current_price),
+    )
 
 
 def get_monthly_state(conn, product_id, month):
@@ -277,14 +281,16 @@ def open_escalation(conn, product_id, cause, detail=None):
     """Insert a new open escalation for product_id/cause and return its id.
 
     detail is stored as its JSON text (json.dumps), or NULL when detail is None.
+
+    Does not commit. The caller must run this inside `with conn:`.
     """
     detail_json = json.dumps(detail) if detail is not None else None
-    with conn:
-        cursor = conn.execute(
-            "INSERT INTO escalations (product_id, cause, detail) VALUES (?, ?, ?)",
-            (product_id, cause, detail_json),
-        )
-        return cursor.lastrowid
+
+    cursor = conn.execute(
+        "INSERT INTO escalations (product_id, cause, detail) VALUES (?, ?, ?)",
+        (product_id, cause, detail_json),
+    )
+    return cursor.lastrowid
 
 
 def resolve_escalation(conn, escalation_id):
