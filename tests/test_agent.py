@@ -3923,3 +3923,73 @@ def test_route_llm_step_size_no_escalation_cause_computes_step():
 
 def test_route_llm_step_size_other_escalation_cause_computes_step():
     assert route_llm_step_size({"escalation_cause": "cap_exceeded"}) == "compute_step"
+
+
+# --- persist_node: all-or-nothing saves ---
+def test_persist_crash_midway_saves_nothing_and_resend_recovers(
+    _mock_staging_db, monkeypatch
+):
+    # A crash between saves must not leave a decision without its escalation:
+    # the idempotency gate would treat a resend as already handled, and the
+    # escalation would be lost silently.
+    conn = _mock_staging_db
+    proceed = {
+        **base,
+        "comp_prices": [80, 40, 35],
+        "prev_comp_prices": [74, 39.24, 39.24],
+        "comp_ratings": [4.5, 4.0, 3.8],
+        "our_rating": 4.0,
+        "current_price": 39,
+        "min_price": 1,
+        "max_price": 1000,
+        "anchor": 30,
+    }
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("simulated crash")
+
+    # monkeypatch.context() restores the real function when the block ends,
+    # so the resend below runs without the crash.
+    with monkeypatch.context() as patch:
+        patch.setattr("src.agent.staging.open_escalation", crash)
+        with pytest.raises(RuntimeError, match="simulated crash"):
+            app.invoke(proceed)
+
+    assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM monthly_state").fetchone()[0] == 0
+
+    # Resending the same observation must now create the escalation.
+    app.invoke(proceed)
+    assert staging.has_open_escalation(conn, "g4") is True
+
+
+def test_persist_commits_held_and_conflict_paths(_mock_staging_db):
+    # in_transaction is True while a write is uncommitted. Reading the row
+    # back would not catch a missing commit, because the same connection
+    # also sees its own uncommitted writes.
+    conn = _mock_staging_db
+    proceed = {
+        **base,
+        "comp_prices": [80, 40, 35],
+        "prev_comp_prices": [74, 39.24, 39.24],
+        "comp_ratings": [4.5, 4.0, 3.8],
+        "our_rating": 4.0,
+        "current_price": 39,
+        "min_price": 1,
+        "max_price": 1000,
+        "anchor": 30,
+    }
+
+    # Main path: a normal escalation.
+    app.invoke(proceed)
+    assert conn.in_transaction is False
+
+    # Held path: a new observation while that escalation is still open.
+    held = app.invoke({**proceed, "observed_at": "2018-09-02T10:00:00Z"})
+    assert held["gate"] == "held"
+    assert conn.in_transaction is False
+
+    # Conflict path: the first observation's key with different prices.
+    conflict = app.invoke({**proceed, "comp_prices": [81, 40, 35]})
+    assert conflict["gate"] == "conflict"
+    assert conn.in_transaction is False

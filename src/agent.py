@@ -1163,14 +1163,23 @@ def persist_node(state: PipelineState) -> dict:
     escalation row for the human to resolve later (step 12), with
     detail_pack stored on it as detail.
 
-    Right after record_decision (on this main path only -- the conflict and
+    Before the main transaction (on this main path only -- the conflict and
     held paths above never make an LLM call, so there is no llm_usage to
     write there), every record in state's llm_usage is written to
     llm_calls via _llm_call_rows, tagged with the active provider's name,
     model_id and both prices (active_llm_config) -- never the bedrock_*
     settings directly, so a run made under one provider is never priced
     or labelled as the other. When llm_usage is absent or empty (no LLM
-    call this run), this writes nothing.
+    call this run), this writes nothing. This write happens outside
+    record_decision's transaction because record_llm_calls commits on its
+    own; running it inside that transaction would commit the decision row
+    early, before monthly_state and the escalation are written alongside it.
+
+    record_decision, upsert_monthly_state (when anchor and current_price
+    are both in state) and open_escalation (when outcome is 'escalated')
+    are grouped under one `with conn:` so they commit together, once, per
+    path: a crash between them must not leave a decision persisted without
+    its matching monthly state or escalation.
     """
     conn = get_connection()
     inputs = {
@@ -1183,25 +1192,27 @@ def persist_node(state: PipelineState) -> dict:
     )
 
     if state.get("gate") == "conflict":
-        staging.open_escalation(
-            conn, state["product_id"], "data_conflict", state["detail_pack"]
-        )
+        with conn:
+            staging.open_escalation(
+                conn, state["product_id"], "data_conflict", state["detail_pack"]
+            )
         return {}
 
     if state.get("gate") == "held":
-        staging.record_decision(
-            conn,
-            state["product_id"],
-            state["observed_key"],
-            "held",
-            None,
-            None,
-            None,
-            state["reason"],
-            None,
-            input_hash,
-            inputs,
-        )
+        with conn:
+            staging.record_decision(
+                conn,
+                state["product_id"],
+                state["observed_key"],
+                "held",
+                None,
+                None,
+                None,
+                state["reason"],
+                None,
+                input_hash,
+                inputs,
+            )
         return {}
 
     if state.get("escalation_cause"):
@@ -1212,20 +1223,6 @@ def persist_node(state: PipelineState) -> dict:
         outcome = "no_change"
     else:
         outcome = "priced"
-
-    staging.record_decision(
-        conn,
-        state["product_id"],
-        state["observed_key"],
-        outcome,
-        state.get("price"),
-        state.get("escalation_cause"),
-        state.get("tier"),
-        state["reason"],
-        state.get("brief"),
-        input_hash,
-        inputs,
-    )
 
     active = active_llm_config()
     staging.record_llm_calls(
@@ -1239,22 +1236,40 @@ def persist_node(state: PipelineState) -> dict:
         ),
     )
 
-    if "anchor" in state and "current_price" in state:
-        month = state["observed_date"].strftime("%Y-%m")
-        current_price = (
-            state["price"] if outcome == "priced" else state["current_price"]
-        )
-        staging.upsert_monthly_state(
-            conn, state["product_id"], month, state["anchor"], current_price
-        )
-
-    if outcome == "escalated":
-        staging.open_escalation(
+    # All-or-nothing: the decision row, its monthly_state update and its
+    # escalation (when outcome is 'escalated') must land together, so a
+    # crash mid-persist never leaves a decision without its escalation.
+    with conn:
+        staging.record_decision(
             conn,
             state["product_id"],
-            state["escalation_cause"],
-            state.get("detail_pack"),
+            state["observed_key"],
+            outcome,
+            state.get("price"),
+            state.get("escalation_cause"),
+            state.get("tier"),
+            state["reason"],
+            state.get("brief"),
+            input_hash,
+            inputs,
         )
+
+        if "anchor" in state and "current_price" in state:
+            month = state["observed_date"].strftime("%Y-%m")
+            current_price = (
+                state["price"] if outcome == "priced" else state["current_price"]
+            )
+            staging.upsert_monthly_state(
+                conn, state["product_id"], month, state["anchor"], current_price
+            )
+
+        if outcome == "escalated":
+            staging.open_escalation(
+                conn,
+                state["product_id"],
+                state["escalation_cause"],
+                state.get("detail_pack"),
+            )
 
     return {}
 
