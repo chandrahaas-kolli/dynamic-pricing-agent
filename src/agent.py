@@ -357,7 +357,7 @@ def _extract_usage(raw):
     return input_tokens, output_tokens, request_id
 
 
-def invoke_with_retries(llm, messages, run_id=None, product_id=None):
+def invoke_with_retries(llm, messages, run_id=None, product_id=None, on_usage=None):
     """Call llm.invoke(messages) with retries, schema-agnostic (reusable by escalation briefs).
 
     Retries up to MAX_ATTEMPTS times on: a retryable ClientError code
@@ -376,6 +376,19 @@ def invoke_with_retries(llm, messages, run_id=None, product_id=None):
     and outcome ("ok" or "invalid_output"). A ClientError or connection/
     timeout attempt adds no record -- there was no answer to measure.
     Records don't carry "call": only the caller knows which prompt it sent.
+
+    on_usage is optional (default None, so existing callers are unaffected).
+    When given, it is called exactly once per answered attempt -- the same
+    ones added to llm_usage ("ok" and "invalid_output") -- with that
+    attempt's record, right after the record is built and before the loop
+    retries or returns. An attempt that raised gets no call, same as it
+    gets no llm_usage record. This function stays schema-agnostic and free
+    of any database code: on_usage is how a caller persists one attempt's
+    usage immediately instead of waiting for the whole call to finish. If
+    on_usage raises, the exception propagates out of this function
+    uncaught -- it is not caught by the retry logic above, so a failure to
+    save usage is never mistaken for a retryable failure of the LLM call,
+    and the attempt is never retried because of it.
 
     Logs one "llm_retry" (WARNING) right before each backoff sleep, and one
     "llm_failed" (ERROR) when every attempt is exhausted (or a non-retryable
@@ -406,15 +419,24 @@ def invoke_with_retries(llm, messages, run_id=None, product_id=None):
             }
             # parsed can also be None with no error if the model skipped the schema entirely.
             if result["parsing_error"] is not None:
-                llm_usage.append({**record, "outcome": "invalid_output"})
+                record = {**record, "outcome": "invalid_output"}
+                llm_usage.append(record)
                 llm_errors.append("invalid output: failed schema validation")
                 error_codes.append("invalid_output")
+                if on_usage is not None:
+                    on_usage(record)
             elif result["parsed"] is None:
-                llm_usage.append({**record, "outcome": "invalid_output"})
+                record = {**record, "outcome": "invalid_output"}
+                llm_usage.append(record)
                 llm_errors.append("invalid output: no structured answer")
                 error_codes.append("invalid_output")
+                if on_usage is not None:
+                    on_usage(record)
             else:
-                llm_usage.append({**record, "outcome": "ok"})
+                record = {**record, "outcome": "ok"}
+                llm_usage.append(record)
+                if on_usage is not None:
+                    on_usage(record)
                 return result["parsed"], llm_errors, attempt + 1, llm_usage
         except ClientError as e:
             code = e.response["Error"]["Code"]
@@ -455,6 +477,40 @@ def invoke_with_retries(llm, messages, run_id=None, product_id=None):
     return None, llm_errors, len(llm_errors), llm_usage
 
 
+def _usage_writer(state, call):
+    """Return an on_usage callback (for invoke_with_retries) that writes one
+    llm_calls row immediately for each answered attempt of this call
+    ("step", "cap_brief" or "market_brief").
+
+    Tags the row with the active provider's name, model_id and both prices
+    (active_llm_config) -- never the bedrock_* settings directly, so a run
+    made under one provider is never priced or labelled as the other.
+    Reuses _llm_call_rows for the row and cost logic, wrapping the single
+    record in a one-item llm_usage list; run_id, product_id and
+    observed_key come from state. Writing immediately, one attempt at a
+    time, is why a crash right after a paid attempt still leaves that
+    attempt's cost in llm_calls instead of losing it.
+    """
+    active = active_llm_config()
+
+    def on_usage(record):
+        rows = _llm_call_rows(
+            {
+                "run_id": state["run_id"],
+                "product_id": state["product_id"],
+                "observed_key": state["observed_key"],
+                "llm_usage": [{**record, "call": call}],
+            },
+            active.provider,
+            active.model_id,
+            active.input_price_per_mtok,
+            active.output_price_per_mtok,
+        )
+        staging.record_llm_calls(get_connection(), rows)
+
+    return on_usage
+
+
 def _cap_brief(state):
     """Ask the LLM for a cap-exceeded brief (one_time_jump vs multi_month_path).
 
@@ -466,7 +522,10 @@ def _cap_brief(state):
     Returns (brief, llm_errors, attempts, llm_usage): brief is
     parsed.model_dump() on success or None on failure. Each llm_usage record
     is tagged call="cap_brief". Never raises on a failed brief; the caller
-    decides what a missing brief means.
+    decides what a missing brief means. Each attempt's usage is also
+    persisted immediately (see _usage_writer) as it answers, independent of
+    this return value; a database error from that write is not treated as
+    a failed brief -- it propagates out of this call instead.
     """
     human_text = CAP_BRIEF_HUMAN_TEMPLATE.format(
         current_price=state["current_price"],
@@ -493,6 +552,7 @@ def _cap_brief(state):
         messages,
         run_id=state["run_id"],
         product_id=state["product_id"],
+        on_usage=_usage_writer(state, "cap_brief"),
     )
     llm_usage = [{**record, "call": "cap_brief"} for record in llm_usage]
 
@@ -515,7 +575,10 @@ def _market_brief(state):
     Returns (brief, llm_errors, attempts, llm_usage): brief is
     parsed.model_dump() on success or None on failure. Each llm_usage record
     is tagged call="market_brief". Never raises on a failed brief; the
-    caller decides what a missing brief means.
+    caller decides what a missing brief means. Each attempt's usage is also
+    persisted immediately (see _usage_writer) as it answers, independent of
+    this return value; a database error from that write is not treated as
+    a failed brief -- it propagates out of this call instead.
     """
     human_text = MARKET_BRIEF_HUMAN_TEMPLATE.format(
         triggered_count=len(state["triggered"]),
@@ -538,6 +601,7 @@ def _market_brief(state):
         messages,
         run_id=state["run_id"],
         product_id=state["product_id"],
+        on_usage=_usage_writer(state, "market_brief"),
     )
     llm_usage = [{**record, "call": "market_brief"} for record in llm_usage]
 
@@ -715,11 +779,13 @@ def run_budget_exhausted(run_id) -> bool:
     """True once this run's total LLM cost (staging.run_cost) reaches
     Settings' max_run_cost_usd.
 
-    Counts only products already persisted -- persist_node is what writes
-    llm_calls rows, so the product currently being priced never counts
-    against its own check. A run can therefore overshoot the budget by at
-    most one more product's worth of LLM calls before the next product
-    sees it as exhausted.
+    Each answered attempt writes its own llm_calls row immediately (the
+    on_usage callback built by _usage_writer, passed to invoke_with_retries),
+    so this reflects every attempt already made in this run by the time it
+    is called. The check itself runs once before a call starts (step or
+    brief), not between that call's own retries, so a run can overshoot the
+    budget by at most one call -- up to MAX_ATTEMPTS paid attempts -- before
+    the next check sees it as exhausted.
     """
     conn = get_connection()
     spent = staging.run_cost(conn, run_id)["estimated_cost_usd"]
@@ -745,6 +811,10 @@ def llm_step_size_node(state: PipelineState) -> dict:
     never falls back to pricing at the target directly. Otherwise the
     call (with retries) is delegated to invoke_with_retries; see its
     docstring for what it retries, what it stops on, and what it returns.
+    Each attempt's usage is also persisted immediately as it answers (see
+    _usage_writer), independent of the llm_usage returned below; a
+    database error from that write propagates and is not treated as a
+    failed step-size call.
 
     If every attempt fails, returns escalate=True, tier='medium',
     escalation_cause='llm_failed', llm_errors (one message per failed
@@ -792,6 +862,7 @@ def llm_step_size_node(state: PipelineState) -> dict:
         messages,
         run_id=state["run_id"],
         product_id=state["product_id"],
+        on_usage=_usage_writer(state, "step"),
     )
     llm_usage = [{**record, "call": "step"} for record in llm_usage]
 
@@ -1100,9 +1171,11 @@ def _llm_call_rows(state, provider, model_id, input_price, output_price) -> list
     carries. cost is None when either token count is None (unknown stays
     unknown, never priced as 0). Pure: provider/model_id/input_price/
     output_price are all passed in, never read from settings, so this has
-    no AWS/Anthropic/env dependency of its own; the caller (persist_node)
-    is what ties them to the active provider pairing, so model and price
-    can never mismatch.
+    no AWS/Anthropic/env dependency of its own. Called once per answered
+    attempt, with a single-record llm_usage list, by the on_usage callback
+    _usage_writer builds -- that callback is what ties the row to the
+    active provider pairing at the moment each attempt lands, so model and
+    price can never mismatch.
     """
     rows = []
     for record in state.get("llm_usage", []):
@@ -1163,17 +1236,12 @@ def persist_node(state: PipelineState) -> dict:
     escalation row for the human to resolve later (step 12), with
     detail_pack stored on it as detail.
 
-    Before the main transaction (on this main path only -- the conflict and
-    held paths above never make an LLM call, so there is no llm_usage to
-    write there), every record in state's llm_usage is written to
-    llm_calls via _llm_call_rows, tagged with the active provider's name,
-    model_id and both prices (active_llm_config) -- never the bedrock_*
-    settings directly, so a run made under one provider is never priced
-    or labelled as the other. When llm_usage is absent or empty (no LLM
-    call this run), this writes nothing. This write happens outside
-    record_decision's transaction because record_llm_calls commits on its
-    own; running it inside that transaction would commit the decision row
-    early, before monthly_state and the escalation are written alongside it.
+    Does not write llm_calls: each attempt's usage is persisted immediately
+    when it answers, by the on_usage callback _usage_writer builds (passed
+    to invoke_with_retries from llm_step_size_node, _cap_brief and
+    _market_brief). Writing immediately, one attempt at a time, means a
+    crash before this node runs still leaves that attempt's cost in
+    llm_calls.
 
     record_decision, upsert_monthly_state (when anchor and current_price
     are both in state) and open_escalation (when outcome is 'escalated')
@@ -1223,18 +1291,6 @@ def persist_node(state: PipelineState) -> dict:
         outcome = "no_change"
     else:
         outcome = "priced"
-
-    active = active_llm_config()
-    staging.record_llm_calls(
-        conn,
-        _llm_call_rows(
-            state,
-            active.provider,
-            active.model_id,
-            active.input_price_per_mtok,
-            active.output_price_per_mtok,
-        ),
-    )
 
     # All-or-nothing: the decision row, its monthly_state update and its
     # escalation (when outcome is 'escalated') must land together, so a
