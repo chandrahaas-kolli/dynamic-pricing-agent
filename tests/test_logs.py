@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from datetime import UTC, datetime
@@ -146,3 +147,43 @@ def test_logged_node_failing_node_logs_node_error_and_reraises_same_exception(ca
 def test_logged_node_keeps_the_wrapped_function_name():
     wrapped = logged_node(_some_node)
     assert wrapped.__name__ == "_some_node"
+
+
+def test_logged_node_awaits_async_node_and_logs_node_end(capsys):
+    configure_logging()
+
+    async def _slow_node(state):
+        await asyncio.sleep(0.05)
+        return {"price": 55}
+
+    wrapped = logged_node(_slow_node)
+    result = asyncio.run(wrapped({"run_id": "r1", "product_id": "g4"}))
+
+    assert result == {"price": 55}
+    assert wrapped.__name__ == "_slow_node"
+    record = json.loads(capsys.readouterr().out.splitlines()[0])
+    assert record["event"] == "node_end"
+    assert record["changed"] == ["price"]
+    # Timing must include the wait, not just the time to create the coroutine.
+    assert record["duration_ms"] >= 40
+
+
+def test_logged_node_failing_async_node_logs_node_error_and_reraises(capsys):
+    configure_logging()
+
+    async def _failing_async_node(state):
+        raise ValueError("boom")
+
+    wrapped = logged_node(_failing_async_node)
+
+    with pytest.raises(ValueError, match="boom"):
+        asyncio.run(wrapped({"run_id": "r1", "product_id": "g4"}))
+
+    out = capsys.readouterr().out
+    record = json.loads(out.splitlines()[0])
+    assert record["event"] == "node_error"
+    assert record["level"] == "ERROR"
+    assert record["node"] == "_failing_async_node"
+    assert record["error_type"] == "ValueError"
+    # The message text ("boom") is never logged, only the exception's type.
+    assert "boom" not in out

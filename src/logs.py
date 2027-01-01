@@ -13,6 +13,7 @@ logging's own lastResort handler, which prints plain text, not JSON.
 """
 
 import functools
+import inspect
 import json
 import logging
 import sys
@@ -77,15 +78,24 @@ def configure_logging(level="INFO"):
         logger.addHandler(handler)
 
 
-def logged_node(func: Callable[[NodeState], dict[str, Any]]):
+def logged_node(func: Callable[[NodeState], Any]):
     # No "-> Callable[[NodeState], dict[str, Any]]" here on purpose: with it,
     # mypy widens the result to a plain Callable type that LangGraph's
     # heavily overloaded add_node can no longer match (it matches a def's
     # inferred type, not a Callable[...] alias, against its Protocol
-    # overloads). Leaving the return type to be inferred from `shell`'s own
-    # annotation keeps add_node(name, logged_node(some_node)) type-checking.
+    # overloads). Leaving the return type to be inferred from whichever of
+    # shell or async_shell is actually returned -- each carries its own
+    # matching annotation -- keeps add_node(name, logged_node(some_node))
+    # type-checking either way.
     """Wrap a graph node with one "node_end" (success) or "node_error"
     (exception) log line per call.
+
+    Works for a normal node (a plain function) or an async node (a
+    coroutine function). Which one func is is checked once, via
+    inspect.iscoroutinefunction: an async node gets async_shell, which
+    awaits func, so duration_ms includes the time spent waiting, not just
+    the time to create the coroutine; a normal node gets shell, which
+    calls func directly. Both log the same fields in the same way.
 
     Logs run_id, product_id, node (func.__name__), duration_ms, and on
     success, changed (the NAMES of the keys the node returned -- never
@@ -99,24 +109,18 @@ def logged_node(func: Callable[[NodeState], dict[str, Any]]):
     passthrough, which this does not do.
     """
 
-    @functools.wraps(func)
-    def shell(state: NodeState) -> dict[str, Any]:
-        start = time.perf_counter()
-        try:
-            result = func(state)
-            changed = sorted(result)
-        except Exception as err:
-            log_event(
-                "node_error",
-                level="ERROR",
-                run_id=state.get("run_id"),
-                product_id=state.get("product_id"),
-                node=func.__name__,
-                error_type=type(err).__name__,
-                duration_ms=round((time.perf_counter() - start) * 1000, 1),
-            )
-            raise
+    def log_error(state, start, err):
+        log_event(
+            "node_error",
+            level="ERROR",
+            run_id=state.get("run_id"),
+            product_id=state.get("product_id"),
+            node=func.__name__,
+            error_type=type(err).__name__,
+            duration_ms=round((time.perf_counter() - start) * 1000, 1),
+        )
 
+    def log_end(state, start, changed):
         log_event(
             "node_end",
             level="INFO",
@@ -126,6 +130,34 @@ def logged_node(func: Callable[[NodeState], dict[str, Any]]):
             duration_ms=round((time.perf_counter() - start) * 1000, 1),
             changed=changed,
         )
+
+    @functools.wraps(func)
+    def shell(state: NodeState) -> dict[str, Any]:
+        start = time.perf_counter()
+        try:
+            result = func(state)
+            changed = sorted(result)
+        except Exception as err:
+            log_error(state, start, err)
+            raise
+
+        log_end(state, start, changed)
         return result
+
+    @functools.wraps(func)
+    async def async_shell(state: NodeState) -> dict[str, Any]:
+        start = time.perf_counter()
+        try:
+            result = await func(state)
+            changed = sorted(result)
+        except Exception as err:
+            log_error(state, start, err)
+            raise
+
+        log_end(state, start, changed)
+        return result
+
+    if inspect.iscoroutinefunction(func):
+        return async_shell
 
     return shell
