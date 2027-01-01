@@ -397,7 +397,7 @@ dev = [
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "pytest-cov", specifier = ">=7.1.0" },
     { name = "ruff", specifier = ">=0.17.8" },
-    { name = "types-python-dateutil", specifier = ">=2.9.0.20261216" },
+    { name = "types-python-dateutil", specifier = ">=2.9.0.20261223" },
 ]
 
 [[package]]
@@ -1497,11 +1497,11 @@ wheels = [
 
 [[package]]
 name = "types-python-dateutil"
-version = "2.9.0.20261216"
+version = "2.9.0.20261223"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/ea/5f/1493306cd8af2b5d612929888e02d7220c4b9657c89988c42db989bea372/types_python_dateutil-2.9.0.20261216.tar.gz", hash = "sha256:6590549f295f8211ac2c0f81a71c803f4da28f3eba1a46e97b517d28305f9227", size = 18134, upload-time = "2026-12-16T12:57:46.519Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c5/ba/b1b8afafe594b0c62632b976e4773fe58f913b4c29255577006bab2d1293/types_python_dateutil-2.9.0.20261223.tar.gz", hash = "sha256:3342316c003a8380f8eef165ac0b73433b527e25d75ff4762e56d1f31c33accf", size = 18218, upload-time = "2026-12-23T07:58:59.931Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9f/57/4068b210d32c332fd59e795292e4165ee40669e2d71dcab11718fa026305/types_python_dateutil-2.9.0.20261216-py3-none-any.whl", hash = "sha256:d6a32cc3f2feb596b13f6fef949936b31f366d616ea39cd4d7449c49342864f1", size = 18567, upload-time = "2026-12-16T12:57:45.79Z" },
+    { url = "https://files.pythonhosted.org/packages/ee/ce/a2d9947c503e6b4d21134c0faedbecd89ddfe93e55724442b8d43bddfefa/types_python_dateutil-2.9.0.20261223-py3-none-any.whl", hash = "sha256:69d4c9846c9deed050d3f561c618d91fd9c1431854870985ba60d48a677bf468", size = 18564, upload-time = "2026-12-23T07:58:59.172Z" },
 ]
 
 [[package]]
