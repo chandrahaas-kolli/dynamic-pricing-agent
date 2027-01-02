@@ -1,7 +1,7 @@
 """Optional Langfuse tracing for the pricing graph.
 
 get_trace_config builds the config dict a caller passes to the graph:
-app.invoke(state, config=get_trace_config(run_id, product_id)). Tracing is
+await app.ainvoke(state, config=get_trace_config(run_id, product_id)). Tracing is
 on only when both Langfuse keys are configured on Settings (src/config.py);
 otherwise get_trace_config returns {} and no Langfuse client is ever
 created, so importing this module -- or calling it with tracing off --
@@ -58,7 +58,7 @@ def get_langfuse_client():
 
 
 def get_trace_config(run_id, product_id):
-    """Return the config dict for app.invoke(state, config=get_trace_config(...)).
+    """Return the config dict for await app.ainvoke(state, config=get_trace_config(...)).
 
     {} (no client, no callbacks, no network) when tracing is off. Otherwise
     {"callbacks": [a CallbackHandler], "metadata": {...}}: metadata carries
@@ -86,7 +86,7 @@ def shutdown_tracing():
     """Flush any pending traces and stop Langfuse's background threads.
 
     Callers must call this once after a run finishes (e.g. a finally block
-    around app.invoke, or at process exit) whenever tracing might be on --
+    around await app.ainvoke, or at process exit) whenever tracing might be on --
     a short-lived process can otherwise exit before its traces are sent.
     No-op when no client was ever created (tracing off for this process).
     """
