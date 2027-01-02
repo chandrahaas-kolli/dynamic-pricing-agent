@@ -1,3 +1,4 @@
+import asyncio
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -108,7 +109,7 @@ def test_bedrock_client_config_sends_exactly_one_request_per_invoke(throttling_s
 def test_invoke_with_retries_sends_exactly_max_attempts_requests(
     monkeypatch, throttling_stub
 ):
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
 
     llm = ChatBedrockConverse(
         model=get_settings().bedrock_model_id,
@@ -119,8 +120,10 @@ def test_invoke_with_retries_sends_exactly_max_attempts_requests(
         endpoint_url=throttling_stub,
     ).with_structured_output(StepDecision, include_raw=True)
 
-    parsed, llm_errors, attempts, llm_usage = invoke_with_retries(
-        llm, [SystemMessage(content="sys"), HumanMessage(content="hi")]
+    parsed, llm_errors, attempts, llm_usage = asyncio.run(
+        invoke_with_retries(
+            llm, [SystemMessage(content="sys"), HumanMessage(content="hi")]
+        )
     )
 
     assert parsed is None

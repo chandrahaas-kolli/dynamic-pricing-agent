@@ -1,8 +1,10 @@
+import asyncio
 import http.server
 import json
 import os
 import sqlite3
 import threading
+import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TypedDict
@@ -92,7 +94,7 @@ class _FakeStepLLM:
         self.messages = None
         self.call_count = 0
 
-    def invoke(self, messages):
+    async def ainvoke(self, messages):
         self.messages = messages
         self.call_count += 1
         if self._side_effects is not None:
@@ -127,7 +129,7 @@ def test_invoke_with_retries_ok_attempt_records_tokens_and_request_id():
             "raw": _raw(input_tokens=120, output_tokens=40, request_id="req-1"),
         }
     )
-    parsed, errors, attempts, usage = invoke_with_retries(fake, [])
+    parsed, errors, attempts, usage = asyncio.run(invoke_with_retries(fake, []))
     assert parsed is not None
     assert usage == [
         {
@@ -143,7 +145,7 @@ def test_invoke_with_retries_ok_attempt_records_tokens_and_request_id():
 def test_invoke_with_retries_invalid_output_attempt_records_tokens_and_request_id(
     monkeypatch,
 ):
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
     fake = _FakeStepLLM(
         {
             "parsed": None,
@@ -151,7 +153,7 @@ def test_invoke_with_retries_invalid_output_attempt_records_tokens_and_request_i
             "raw": _raw(input_tokens=80, output_tokens=5, request_id="req-2"),
         }
     )
-    _, _, _, usage = invoke_with_retries(fake, [])
+    _, _, _, usage = asyncio.run(invoke_with_retries(fake, []))
     assert usage[0] == {
         "attempt": 1,
         "input_tokens": 80,
@@ -162,18 +164,18 @@ def test_invoke_with_retries_invalid_output_attempt_records_tokens_and_request_i
 
 
 def test_invoke_with_retries_missing_raw_gives_none_tokens_never_zero(monkeypatch):
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
     fake = _FakeStepLLM({"parsed": None, "parsing_error": None, "raw": None})
-    _, _, _, usage = invoke_with_retries(fake, [])
+    _, _, _, usage = asyncio.run(invoke_with_retries(fake, []))
     assert usage[0]["input_tokens"] is None
     assert usage[0]["output_tokens"] is None
     assert usage[0]["request_id"] is None
 
 
 def test_invoke_with_retries_raw_with_no_usage_metadata_gives_none_tokens(monkeypatch):
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
     fake = _FakeStepLLM({"parsed": None, "parsing_error": None, "raw": _raw()})
-    _, _, _, usage = invoke_with_retries(fake, [])
+    _, _, _, usage = asyncio.run(invoke_with_retries(fake, []))
     assert usage[0]["input_tokens"] is None
     assert usage[0]["output_tokens"] is None
     assert usage[0]["request_id"] is None
@@ -181,7 +183,7 @@ def test_invoke_with_retries_raw_with_no_usage_metadata_gives_none_tokens(monkey
 
 def test_invoke_with_retries_throttled_attempts_produce_no_usage_record():
     fake = _FakeStepLLM([_client_error("ThrottlingException")] * 3)
-    _, errors, attempts, usage = invoke_with_retries(fake, [])
+    _, errors, attempts, usage = asyncio.run(invoke_with_retries(fake, []))
     assert attempts == 3
     assert usage == []
 
@@ -202,7 +204,7 @@ def test_invoke_with_retries_mixed_run_records_only_answered_attempts():
             },
         ]
     )
-    parsed, errors, attempts, usage = invoke_with_retries(fake, [])
+    parsed, errors, attempts, usage = asyncio.run(invoke_with_retries(fake, []))
     assert parsed is not None
     assert attempts == 3
     assert [record["attempt"] for record in usage] == [1, 3]
@@ -213,11 +215,11 @@ def test_invoke_with_retries_mixed_run_records_only_answered_attempts():
 def test_invoke_with_retries_logs_llm_retry_before_each_backoff_sleep(
     monkeypatch, capsys
 ):
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
     configure_logging()
     fake = _FakeStepLLM([_client_error("ThrottlingException", "do not log this")] * 3)
 
-    invoke_with_retries(fake, [])
+    asyncio.run(invoke_with_retries(fake, []))
 
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     retries = [line for line in lines if line["event"] == "llm_retry"]
@@ -229,11 +231,11 @@ def test_invoke_with_retries_logs_llm_retry_before_each_backoff_sleep(
 def test_invoke_with_retries_logs_llm_failed_with_codes_only_on_exhaustion(
     monkeypatch, capsys
 ):
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
     configure_logging()
     fake = _FakeStepLLM([_client_error("ThrottlingException", "do not log this")] * 3)
 
-    invoke_with_retries(fake, [])
+    asyncio.run(invoke_with_retries(fake, []))
 
     out = capsys.readouterr().out
     lines = [json.loads(line) for line in out.splitlines()]
@@ -250,7 +252,7 @@ def test_invoke_with_retries_logs_llm_failed_immediately_on_non_retryable_error(
     configure_logging()
     fake = _FakeStepLLM([_client_error("AccessDeniedException", "do not log this")])
 
-    invoke_with_retries(fake, [])
+    asyncio.run(invoke_with_retries(fake, []))
 
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [line["event"] for line in lines] == ["llm_failed"]
@@ -260,16 +262,56 @@ def test_invoke_with_retries_logs_llm_failed_immediately_on_non_retryable_error(
 def test_invoke_with_retries_direct_call_without_ids_logs_none_for_both(
     monkeypatch, capsys
 ):
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
     configure_logging()
     fake = _FakeStepLLM([_client_error("ThrottlingException")] * 3)
 
-    invoke_with_retries(fake, [])  # no run_id/product_id passed
+    asyncio.run(invoke_with_retries(fake, []))  # no run_id/product_id passed
 
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert lines  # llm_retry x2 + llm_failed
     assert all(line["run_id"] is None for line in lines)
     assert all(line["product_id"] is None for line in lines)
+
+
+class _FlakyOnceLLM:
+    """Async stand-in for a structured LLM: the first call returns no parsed
+    answer, which forces one retry, and every later call succeeds.
+    """
+
+    def __init__(self):
+        self.call_count = 0
+
+    async def ainvoke(self, messages):
+        self.call_count += 1
+        if self.call_count == 1:
+            return {"parsed": None, "parsing_error": None, "raw": None}
+        return {
+            "parsed": StepDecision(step_pct=0.02, rationale="x"),
+            "parsing_error": None,
+            "raw": None,
+        }
+
+
+def test_invoke_with_retries_backoff_does_not_block_other_products(monkeypatch):
+    # Each product waits 0.2s once. Waiting together takes about 0.2s in
+    # total; a blocking sleep would make them queue, about 1.0s.
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0.2, 0.2))
+    fakes = [_FlakyOnceLLM() for _ in range(5)]
+
+    async def _run_all():
+        return await asyncio.gather(*(invoke_with_retries(fake, []) for fake in fakes))
+
+    start = time.perf_counter()
+    results = asyncio.run(_run_all())
+    elapsed = time.perf_counter() - start
+
+    for parsed, errors, attempts, _ in results:
+        assert parsed is not None
+        assert errors == ["invalid output: no structured answer"]
+        assert attempts == 2
+    assert [fake.call_count for fake in fakes] == [2] * 5
+    assert elapsed < 0.6
 
 
 # escalate_node now calls _cap_brief/_market_brief whenever needs_brief is
@@ -524,7 +566,7 @@ def test_json_schema_structured_output_treats_constraint_violation_as_invalid_ou
     monkeypatch,
 ):
     # Builds the REAL with_structured_output(method="json_schema") runnable
-    # against a real ChatAnthropic instance -- only ChatAnthropic._generate
+    # against a real ChatAnthropic instance -- only ChatAnthropic._agenerate
     # is patched, so no network call happens, but with_fallbacks,
     # PydanticOutputParser and the include_raw wrapping are all exercised
     # as they run in production. step_pct's bounds (0, 0.05) are exactly
@@ -544,11 +586,11 @@ def test_json_schema_structured_output_treats_constraint_violation_as_invalid_ou
         ]
     )
 
-    def _fake_generate(self, messages, stop=None, run_manager=None, **kwargs):
+    async def _fake_agenerate(self, messages, stop=None, run_manager=None, **kwargs):
         return ChatResult(generations=[ChatGeneration(message=next(responses))])
 
-    monkeypatch.setattr(ChatAnthropic, "_generate", _fake_generate)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr(ChatAnthropic, "_agenerate", _fake_agenerate)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
 
     model = ChatAnthropic(
         model_name="claude-sonnet-5-5", api_key="sk-test", max_retries=0
@@ -557,7 +599,7 @@ def test_json_schema_structured_output_treats_constraint_violation_as_invalid_ou
         StepDecision, include_raw=True, method="json_schema"
     )
 
-    parsed, errors, attempts, usage = invoke_with_retries(runnable, [])
+    parsed, errors, attempts, usage = asyncio.run(invoke_with_retries(runnable, []))
 
     assert parsed.step_pct == 0.03
     assert attempts == 2
@@ -606,12 +648,12 @@ def test_chat_anthropic_max_retries_zero_proven_via_stub_server(monkeypatch):
         monkeypatch.setenv("LLM_PROVIDER", "anthropic")
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-key")
         monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{port}")
-        monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+        monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
         get_settings.cache_clear()
 
         llm = get_step_llm()
-        parsed, errors, attempts, usage = invoke_with_retries(
-            llm, [HumanMessage(content="hi")]
+        parsed, errors, attempts, usage = asyncio.run(
+            invoke_with_retries(llm, [HumanMessage(content="hi")])
         )
 
         assert parsed is None
@@ -643,7 +685,7 @@ class _RaisingLLM:
         self.exc = exc
         self.call_count = 0
 
-    def invoke(self, messages):
+    async def ainvoke(self, messages):
         self.call_count += 1
         raise self.exc
 
@@ -663,10 +705,10 @@ class _RaisingLLM:
 def test_invoke_with_retries_anthropic_retryable_exceptions_retry_to_exhaustion(
     monkeypatch, exc_cls
 ):
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
     fake = _RaisingLLM(_anthropic_exception(exc_cls))
 
-    parsed, errors, attempts, usage = invoke_with_retries(fake, [])
+    parsed, errors, attempts, usage = asyncio.run(invoke_with_retries(fake, []))
 
     assert parsed is None
     assert attempts == MAX_ATTEMPTS
@@ -688,7 +730,7 @@ def test_invoke_with_retries_anthropic_non_retryable_exceptions_stop_immediately
 ):
     fake = _RaisingLLM(_anthropic_exception(exc_cls))
 
-    parsed, errors, attempts, usage = invoke_with_retries(fake, [])
+    parsed, errors, attempts, usage = asyncio.run(invoke_with_retries(fake, []))
 
     assert parsed is None
     assert attempts == 1
@@ -726,7 +768,7 @@ def _gate_state(**overrides):
 
 
 def test_gate_node_empty_db_proceeds(_mock_staging_db):
-    result = gate_node(_gate_state())
+    result = asyncio.run(gate_node(_gate_state()))
     assert result == {"gate": "proceed"}
 
 
@@ -754,7 +796,7 @@ def test_gate_node_same_key_same_inputs_duplicate(_mock_staging_db):
         input_hash,
         inputs,
     )
-    result = gate_node(state)
+    result = asyncio.run(gate_node(state))
     assert result["gate"] == "duplicate"
     assert result["stored_decision"]["product_id"] == "g4"
     assert result["stored_decision"]["outcome"] == "priced"
@@ -785,7 +827,7 @@ def test_gate_node_same_key_different_comp_prices_conflict(_mock_staging_db):
         stored_input_hash,
         stored_inputs,
     )
-    result = gate_node(state)
+    result = asyncio.run(gate_node(state))
     assert result["gate"] == "conflict"
     assert result["escalation_cause"] == "data_conflict"
     assert result["tier"] == "medium"
@@ -801,7 +843,7 @@ def test_gate_node_same_key_different_comp_prices_conflict(_mock_staging_db):
 def test_gate_node_new_key_open_escalation_held(_mock_staging_db):
     conn = _mock_staging_db
     staging.open_escalation(conn, "g4", "cap_exceeded")
-    result = gate_node(_gate_state())
+    result = asyncio.run(gate_node(_gate_state()))
     assert result == {"gate": "held"}
 
 
@@ -832,7 +874,7 @@ def test_gate_node_same_key_same_inputs_and_open_escalation_still_duplicate(
         inputs,
     )
     staging.open_escalation(conn, "g4", "cap_exceeded")
-    result = gate_node(state)
+    result = asyncio.run(gate_node(state))
     assert result["gate"] == "duplicate"
 
 
@@ -868,7 +910,7 @@ def test_gate_node_duplicate_detected_across_different_spellings_of_same_instant
     resent_observed_at = "2018-09-01T15:30:00+05:30"
     resent_key = canonical_timestamp(validate_observed_at("g4", resent_observed_at))
     resent_state = _gate_state(observed_at=resent_observed_at, observed_key=resent_key)
-    result = gate_node(resent_state)
+    result = asyncio.run(gate_node(resent_state))
     assert result["gate"] == "duplicate"
 
 
@@ -909,7 +951,7 @@ def test_escalate_node_competitor_move_single_trigger():
         "comp_prices": [100, 39.5, 39.0],
         "prev_comp_prices": [74, 39.24, 39.24],
     }
-    result = escalate_node(state)
+    result = asyncio.run(escalate_node(state))
     assert result["needs_brief"] is False
     assert result["brief"] is None
     assert set(result["detail_pack"].keys()) == {
@@ -944,7 +986,7 @@ def test_escalate_node_competitor_move_double_trigger():
         "comp_ratings": [4.5, 4.0, 3.8],
         "percent_diff": [35.1, 40.2, -0.6],
     }
-    result = escalate_node(state)
+    result = asyncio.run(escalate_node(state))
     assert result["needs_brief"] is True
 
 
@@ -975,7 +1017,7 @@ def _cap_escalation_state(**overrides):
 
 
 def test_escalate_node_cap_exceeded():
-    result = escalate_node(_cap_escalation_state())
+    result = asyncio.run(escalate_node(_cap_escalation_state()))
     assert result["needs_brief"] is True
     assert set(result["detail_pack"].keys()) == {
         "target_price",
@@ -990,18 +1032,20 @@ def test_escalate_node_cap_exceeded():
 
 def test_escalate_node_unknown_cause():
     with pytest.raises(ValueError):
-        escalate_node({"escalation_cause": "something_else"})
+        asyncio.run(escalate_node({"escalation_cause": "something_else"}))
 
 
 def test_escalate_node_missing_cause():
     with pytest.raises(ValueError):
-        escalate_node({})
+        asyncio.run(escalate_node({}))
 
 
 def test_escalate_node_budget_exceeded_no_brief_detail_pack_has_budget(monkeypatch):
     monkeypatch.setenv("MAX_RUN_COST_USD", "2.5")
-    result = escalate_node(
-        {"run_id": "r1", "product_id": "g4", "escalation_cause": "budget_exceeded"}
+    result = asyncio.run(
+        escalate_node(
+            {"run_id": "r1", "product_id": "g4", "escalation_cause": "budget_exceeded"}
+        )
     )
     assert result["needs_brief"] is False
     assert result["brief"] is None
@@ -1011,7 +1055,7 @@ def test_escalate_node_budget_exceeded_no_brief_detail_pack_has_budget(monkeypat
 
 
 def test_escalate_node_cap_exceeded_brief_filled():
-    result = escalate_node(_cap_escalation_state())
+    result = asyncio.run(escalate_node(_cap_escalation_state()))
     assert result["brief"] == {
         "recommendation": "multi_month_path",
         "rationale": "Gradual is safer.",
@@ -1067,7 +1111,7 @@ def test_escalate_node_cap_exceeded_brief_skipped_when_budget_exhausted(
     monkeypatch.setattr("src.agent.get_cap_brief_llm", lambda: fake)
     configure_logging()
 
-    result = escalate_node(_cap_escalation_state())
+    result = asyncio.run(escalate_node(_cap_escalation_state()))
 
     # The escalation itself (cause, detail_pack, needs_brief) proceeds
     # unchanged -- only the brief call is skipped.
@@ -1100,7 +1144,7 @@ def test_escalate_node_cap_exceeded_brief_appends_to_existing_usage():
             "call": "step",
         }
     ]
-    result = escalate_node(_cap_escalation_state(llm_usage=prior_usage))
+    result = asyncio.run(escalate_node(_cap_escalation_state(llm_usage=prior_usage)))
     assert result["llm_usage"] == [
         prior_usage[0],
         {
@@ -1139,7 +1183,7 @@ def test_escalate_node_competitor_move_double_trigger_brief_filled():
         "comp_ratings": [4.5, 4.0, 3.8],
         "percent_diff": [35.1, 40.2, -0.6],
     }
-    result = escalate_node(state)
+    result = asyncio.run(escalate_node(state))
     assert result["brief"] == {
         "likely_cause": "market_shift",
         "rationale": "Both movers rose together.",
@@ -1216,7 +1260,7 @@ def test_escalate_node_competitor_move_brief_skipped_when_budget_exhausted(
         "comp_ratings": [4.5, 4.0, 3.8],
         "percent_diff": [35.1, 40.2, -0.6],
     }
-    result = escalate_node(state)
+    result = asyncio.run(escalate_node(state))
 
     assert result["needs_brief"] is True
     assert result["brief"] is None
@@ -1243,7 +1287,7 @@ def test_escalate_node_competitor_move_single_trigger_no_brief_keys():
         "comp_prices": [100, 39.5, 39.0],
         "prev_comp_prices": [74, 39.24, 39.24],
     }
-    result = escalate_node(state)
+    result = asyncio.run(escalate_node(state))
     assert result["brief"] is None
     assert "brief_errors" not in result
     assert "brief_attempts" not in result
@@ -1266,7 +1310,7 @@ def test_escalate_node_llm_failed_no_brief_keys():
         "llm_attempts": 3,
         "llm_usage": prior_usage,
     }
-    result = escalate_node(state)
+    result = asyncio.run(escalate_node(state))
     assert result["needs_brief"] is False
     assert result["brief"] is None
     assert "brief_errors" not in result
@@ -1292,7 +1336,7 @@ def test_escalate_node_data_conflict_no_brief():
         "stored_outcome": "priced",
     }
     state = {"escalation_cause": "data_conflict", "conflict": conflict}
-    result = escalate_node(state)
+    result = asyncio.run(escalate_node(state))
     assert result["detail_pack"] == conflict
     assert result["needs_brief"] is False
     assert result["brief"] is None
@@ -1303,8 +1347,8 @@ def test_escalate_node_data_conflict_no_brief():
 def test_escalate_node_cap_exceeded_brief_fails_detail_pack_unchanged(monkeypatch):
     fake = _FakeStepLLM([{"parsed": None, "parsing_error": None, "raw": None}] * 3)
     monkeypatch.setattr("src.agent.get_cap_brief_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
-    result = escalate_node(_cap_escalation_state())
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
+    result = asyncio.run(escalate_node(_cap_escalation_state()))
     assert result["brief"] is None
     assert result["brief_errors"] == ["invalid output: no structured answer"] * 3
     assert result["brief_attempts"] == 3
@@ -1517,7 +1561,7 @@ def test_llm_step_size_node_success(monkeypatch):
         }
     )
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    result = llm_step_size_node(_llm_state())
+    result = asyncio.run(llm_step_size_node(_llm_state()))
     assert result == {
         "llm_step_pct": 0.02,
         "llm_rationale": "Room below the higher-rated competitor at 98.",
@@ -1541,8 +1585,8 @@ def test_llm_step_size_node_parsing_error_escalates(monkeypatch):
         {"parsed": None, "parsing_error": ValueError("bad output"), "raw": None}
     )
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
-    result = llm_step_size_node(_llm_state())
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
+    result = asyncio.run(llm_step_size_node(_llm_state()))
     assert result["escalation_cause"] == "llm_failed"
     assert fake.call_count == 3
     assert result["llm_errors"] == ["invalid output: failed schema validation"] * 3
@@ -1557,10 +1601,10 @@ def test_llm_step_size_node_logs_retry_and_failed_with_run_id_and_product_id(
         {"parsed": None, "parsing_error": ValueError("bad output"), "raw": None}
     )
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
     configure_logging()
 
-    llm_step_size_node(_llm_state(run_id="r1", product_id="g4"))
+    asyncio.run(llm_step_size_node(_llm_state(run_id="r1", product_id="g4")))
 
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert lines  # llm_retry x2 + llm_failed
@@ -1571,8 +1615,8 @@ def test_llm_step_size_node_logs_retry_and_failed_with_run_id_and_product_id(
 def test_llm_step_size_node_parsed_none_no_error_escalates(monkeypatch):
     fake = _FakeStepLLM({"parsed": None, "parsing_error": None, "raw": None})
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
-    result = llm_step_size_node(_llm_state())
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
+    result = asyncio.run(llm_step_size_node(_llm_state()))
     assert result["escalation_cause"] == "llm_failed"
     assert fake.call_count == 3
     assert result["llm_errors"] == ["invalid output: no structured answer"] * 3
@@ -1598,7 +1642,9 @@ def test_llm_step_size_node_at_target_no_call(monkeypatch):
         }
     )
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    result = llm_step_size_node(_llm_state(current_price=96, target_price=96))
+    result = asyncio.run(
+        llm_step_size_node(_llm_state(current_price=96, target_price=96))
+    )
     assert result == {}
     assert fake.messages is None
 
@@ -1612,7 +1658,9 @@ def test_llm_step_size_node_at_target_shortcut_never_touches_the_db(monkeypatch)
 
     monkeypatch.setattr("src.agent.get_connection", _boom)
 
-    result = llm_step_size_node(_llm_state(current_price=96, target_price=96))
+    result = asyncio.run(
+        llm_step_size_node(_llm_state(current_price=96, target_price=96))
+    )
 
     assert result == {}
 
@@ -1652,7 +1700,7 @@ def test_llm_step_size_node_budget_exhausted_escalates_without_calling_llm(
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
     configure_logging()
 
-    result = llm_step_size_node(_llm_state())
+    result = asyncio.run(llm_step_size_node(_llm_state()))
 
     assert result == {
         "escalate": True,
@@ -1680,7 +1728,7 @@ def test_llm_step_size_node_crash_on_attempt_two_keeps_attempt_one_row(
     # row should exist afterward -- this is the behavior the immediate
     # write is for: a crash mid-run must not lose a paid attempt's cost.
     conn = _mock_staging_db
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
     fake = _FakeStepLLM(
         [
             {
@@ -1694,10 +1742,39 @@ def test_llm_step_size_node_crash_on_attempt_two_keeps_attempt_one_row(
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
 
     with pytest.raises(RuntimeError, match="simulated crash"):
-        llm_step_size_node(_llm_state())
+        asyncio.run(llm_step_size_node(_llm_state()))
 
     rows = conn.execute("SELECT call, attempt, outcome FROM llm_calls").fetchall()
     assert rows == [("step", 1, "invalid_output")]
+
+
+def test_llm_step_size_node_no_structured_answer_attempt_writes_cost_row(
+    monkeypatch, _mock_staging_db
+):
+    # A paid attempt with no structured answer must still save its cost,
+    # otherwise the run budget adds up too little.
+    conn = _mock_staging_db
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
+    fake = _FakeStepLLM(
+        [
+            {
+                "parsed": None,
+                "parsing_error": None,
+                "raw": _raw(input_tokens=10, output_tokens=2, request_id="req-1"),
+            },
+            {
+                "parsed": StepDecision(step_pct=0.02, rationale="x"),
+                "parsing_error": None,
+                "raw": _raw(input_tokens=12, output_tokens=3, request_id="req-2"),
+            },
+        ]
+    )
+    monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
+
+    asyncio.run(llm_step_size_node(_llm_state()))
+
+    rows = conn.execute("SELECT call, attempt, outcome FROM llm_calls").fetchall()
+    assert rows == [("step", 1, "invalid_output"), ("step", 2, "ok")]
 
 
 def test_persist_node_crash_after_successful_step_call_keeps_cost_row(
@@ -1715,7 +1792,7 @@ def test_persist_node_crash_after_successful_step_call_keeps_cost_row(
         }
     )
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    llm_result = llm_step_size_node(_llm_state())
+    llm_result = asyncio.run(llm_step_size_node(_llm_state()))
     assert conn.execute("SELECT COUNT(*) FROM llm_calls").fetchone()[0] == 1
 
     def crash(*args, **kwargs):
@@ -1739,7 +1816,7 @@ def test_persist_node_crash_after_successful_step_call_keeps_cost_row(
         **llm_result,
     }
     with pytest.raises(RuntimeError, match="simulated crash"):
-        persist_node(state)
+        asyncio.run(persist_node(state))
 
     assert conn.execute("SELECT COUNT(*) FROM llm_calls").fetchone()[0] == 1
     assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 0
@@ -1761,7 +1838,7 @@ def test_app_invoke_cost_save_failure_stops_run_before_persist(
     monkeypatch.setattr("src.agent.staging.record_llm_calls", crash)
 
     with pytest.raises(RuntimeError, match="db down"):
-        app.invoke(_llm_proceed_state())
+        asyncio.run(app.ainvoke(_llm_proceed_state()))
 
     assert fake.call_count == 1
     assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 0
@@ -1771,7 +1848,7 @@ def test_app_invoke_step_invalid_then_ok_writes_exactly_two_llm_calls_rows(
     monkeypatch, _mock_staging_db
 ):
     conn = _mock_staging_db
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
     fake = _FakeStepLLM(
         [
             {
@@ -1784,7 +1861,7 @@ def test_app_invoke_step_invalid_then_ok_writes_exactly_two_llm_calls_rows(
     )
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
 
-    app.invoke(_llm_proceed_state())
+    asyncio.run(app.ainvoke(_llm_proceed_state()))
 
     rows = conn.execute(
         "SELECT call, attempt FROM llm_calls ORDER BY attempt"
@@ -1801,7 +1878,9 @@ def test_llm_step_size_node_human_text_upward(monkeypatch):
         }
     )
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    llm_step_size_node(_llm_state(current_price=90, target_price=96, anchor=92))
+    asyncio.run(
+        llm_step_size_node(_llm_state(current_price=90, target_price=96, anchor=92))
+    )
     human_text = fake.messages[1].content
     assert "Direction: up" in human_text
     assert "Current price: 90.00" in human_text
@@ -1819,7 +1898,9 @@ def test_llm_step_size_node_human_text_downward(monkeypatch):
         }
     )
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    llm_step_size_node(_llm_state(current_price=96, target_price=90, anchor=92))
+    asyncio.run(
+        llm_step_size_node(_llm_state(current_price=96, target_price=90, anchor=92))
+    )
     human_text = fake.messages[1].content
     assert "Direction: down" in human_text
 
@@ -1833,7 +1914,7 @@ def test_llm_step_size_node_system_prompt_sent(monkeypatch):
         }
     )
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    llm_step_size_node(_llm_state())
+    asyncio.run(llm_step_size_node(_llm_state()))
     assert fake.messages[0].content == STEP_SIZE_SYSTEM_PROMPT
 
 
@@ -1953,7 +2034,7 @@ def test_cap_brief_success(monkeypatch):
         }
     )
     monkeypatch.setattr("src.agent.get_cap_brief_llm", lambda: fake)
-    brief, errors, attempts, usage = _cap_brief(_cap_brief_state())
+    brief, errors, attempts, usage = asyncio.run(_cap_brief(_cap_brief_state()))
     assert brief == {
         "recommendation": "multi_month_path",
         "rationale": "Gradual is safer.",
@@ -1975,8 +2056,8 @@ def test_cap_brief_success(monkeypatch):
 def test_cap_brief_three_failures_returns_none(monkeypatch):
     fake = _FakeStepLLM([{"parsed": None, "parsing_error": None, "raw": None}] * 3)
     monkeypatch.setattr("src.agent.get_cap_brief_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
-    brief, errors, attempts, usage = _cap_brief(_cap_brief_state())
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
+    brief, errors, attempts, usage = asyncio.run(_cap_brief(_cap_brief_state()))
     assert brief is None
     assert errors == ["invalid output: no structured answer"] * 3
     assert attempts == 3
@@ -1985,10 +2066,10 @@ def test_cap_brief_three_failures_returns_none(monkeypatch):
 def test_cap_brief_logs_failure_with_run_id_and_product_id(monkeypatch, capsys):
     fake = _FakeStepLLM([{"parsed": None, "parsing_error": None, "raw": None}] * 3)
     monkeypatch.setattr("src.agent.get_cap_brief_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
     configure_logging()
 
-    _cap_brief(_cap_brief_state(run_id="r1", product_id="g4"))
+    asyncio.run(_cap_brief(_cap_brief_state(run_id="r1", product_id="g4")))
 
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert lines  # llm_retry x2 + llm_failed
@@ -2008,7 +2089,7 @@ def test_cap_brief_human_message_contains_months_and_target_reason(monkeypatch):
     )
     monkeypatch.setattr("src.agent.get_cap_brief_llm", lambda: fake)
     state = _cap_brief_state()
-    _cap_brief(state)
+    asyncio.run(_cap_brief(state))
     human_text = fake.messages[1].content
     assert "Months needed at the cap: 4" in human_text
     assert describe_target(state["target_source"], state["target_label"]) in human_text
@@ -2028,7 +2109,7 @@ def test_cap_brief_records_llm_calls_row_tagged_cap_brief(
         }
     )
     monkeypatch.setattr("src.agent.get_cap_brief_llm", lambda: fake)
-    _cap_brief(_cap_brief_state())
+    asyncio.run(_cap_brief(_cap_brief_state()))
     row = conn.execute("SELECT call FROM llm_calls").fetchone()
     assert row == ("cap_brief",)
 
@@ -2073,7 +2154,7 @@ def test_market_brief_success(monkeypatch):
         }
     )
     monkeypatch.setattr("src.agent.get_market_brief_llm", lambda: fake)
-    brief, errors, attempts, usage = _market_brief(_market_brief_state())
+    brief, errors, attempts, usage = asyncio.run(_market_brief(_market_brief_state()))
     assert brief == {
         "likely_cause": "market_shift",
         "rationale": "Both movers rose together.",
@@ -2095,8 +2176,8 @@ def test_market_brief_success(monkeypatch):
 def test_market_brief_three_failures_returns_none(monkeypatch):
     fake = _FakeStepLLM([{"parsed": None, "parsing_error": None, "raw": None}] * 3)
     monkeypatch.setattr("src.agent.get_market_brief_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
-    brief, errors, attempts, usage = _market_brief(_market_brief_state())
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
+    brief, errors, attempts, usage = asyncio.run(_market_brief(_market_brief_state()))
     assert brief is None
     assert errors == ["invalid output: no structured answer"] * 3
     assert attempts == 3
@@ -2105,10 +2186,10 @@ def test_market_brief_three_failures_returns_none(monkeypatch):
 def test_market_brief_logs_failure_with_run_id_and_product_id(monkeypatch, capsys):
     fake = _FakeStepLLM([{"parsed": None, "parsing_error": None, "raw": None}] * 3)
     monkeypatch.setattr("src.agent.get_market_brief_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
     configure_logging()
 
-    _market_brief(_market_brief_state(run_id="r1", product_id="g4"))
+    asyncio.run(_market_brief(_market_brief_state(run_id="r1", product_id="g4")))
 
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert lines  # llm_retry x2 + llm_failed
@@ -2127,7 +2208,7 @@ def test_market_brief_human_message_contains_counts_and_flagged_line(monkeypatch
         }
     )
     monkeypatch.setattr("src.agent.get_market_brief_llm", lambda: fake)
-    _market_brief(_market_brief_state())
+    asyncio.run(_market_brief(_market_brief_state()))
     human_text = fake.messages[1].content
     assert (
         "Competitors that moved 30% or more in this observation: 2 of 3" in human_text
@@ -2152,7 +2233,7 @@ def test_market_brief_records_llm_calls_row_tagged_market_brief(
         }
     )
     monkeypatch.setattr("src.agent.get_market_brief_llm", lambda: fake)
-    _market_brief(_market_brief_state())
+    asyncio.run(_market_brief(_market_brief_state()))
     row = conn.execute("SELECT call FROM llm_calls").fetchone()
     assert row == ("market_brief",)
 
@@ -2183,7 +2264,7 @@ def test_a_looping_graph_built_the_same_way_raises_at_the_recursion_limit():
     )
 
     with pytest.raises(GraphRecursionError):
-        looping_app.invoke({"count": 0})
+        asyncio.run(looping_app.ainvoke({"count": 0}))
 
 
 def test_app_get_graph_still_works_through_the_bound_config():
@@ -2204,16 +2285,28 @@ base = {
 
 
 def test_app_invoke_double_trigger():
-    result = app.invoke(
-        {**base, "comp_prices": [100, 55, 39.0], "prev_comp_prices": [74, 39.24, 39.24]}
+    result = asyncio.run(
+        app.ainvoke(
+            {
+                **base,
+                "comp_prices": [100, 55, 39.0],
+                "prev_comp_prices": [74, 39.24, 39.24],
+            }
+        )
     )
     assert result["escalation_cause"] == "competitor_move"
     assert result["needs_brief"] is True
 
 
 def test_app_invoke_double_trigger_brief_filled():
-    result = app.invoke(
-        {**base, "comp_prices": [100, 55, 39.0], "prev_comp_prices": [74, 39.24, 39.24]}
+    result = asyncio.run(
+        app.ainvoke(
+            {
+                **base,
+                "comp_prices": [100, 55, 39.0],
+                "prev_comp_prices": [74, 39.24, 39.24],
+            }
+        )
     )
     assert result["brief"] == {
         "likely_cause": "market_shift",
@@ -2224,12 +2317,14 @@ def test_app_invoke_double_trigger_brief_filled():
 
 
 def test_app_invoke_single_trigger_no_brief():
-    result = app.invoke(
-        {
-            **base,
-            "comp_prices": [100, 39.5, 39.0],
-            "prev_comp_prices": [74, 39.24, 39.24],
-        }
+    result = asyncio.run(
+        app.ainvoke(
+            {
+                **base,
+                "comp_prices": [100, 39.5, 39.0],
+                "prev_comp_prices": [74, 39.24, 39.24],
+            }
+        )
     )
     assert result["brief"] is None
     assert "brief_errors" not in result
@@ -2247,7 +2342,7 @@ def test_app_invoke_cap_exceeded():
         "max_price": 1000,
         "anchor": 30,
     }
-    result = app.invoke(proceed)
+    result = asyncio.run(app.ainvoke(proceed))
     assert result["escalation_cause"] == "cap_exceeded"
     assert result["needs_brief"] is True
     assert "price" not in result
@@ -2265,7 +2360,7 @@ def test_app_invoke_cap_exceeded_brief_filled():
         "max_price": 1000,
         "anchor": 30,
     }
-    result = app.invoke(proceed)
+    result = asyncio.run(app.ainvoke(proceed))
     assert result["brief"] == {
         "recommendation": "multi_month_path",
         "rationale": "Gradual is safer.",
@@ -2279,7 +2374,7 @@ def test_app_invoke_cap_exceeded_brief_filled():
 def test_app_invoke_cap_exceeded_brief_fails_reason_unavailable(monkeypatch):
     fake = _FakeStepLLM([{"parsed": None, "parsing_error": None, "raw": None}] * 3)
     monkeypatch.setattr("src.agent.get_cap_brief_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
     proceed = {
         **base,
         "comp_prices": [80, 40, 35],
@@ -2291,7 +2386,7 @@ def test_app_invoke_cap_exceeded_brief_fails_reason_unavailable(monkeypatch):
         "max_price": 1000,
         "anchor": 30,
     }
-    result = app.invoke(proceed)
+    result = asyncio.run(app.ainvoke(proceed))
     assert result["reason"].endswith("Brief unavailable.")
     assert "price" not in result
 
@@ -2756,23 +2851,27 @@ def test_reason_node_epsilon_formatting():
 
 # --- reason_node, graph-level via app.invoke ---
 def test_app_invoke_reason_none():
-    result = app.invoke(
-        {
-            **base,
-            "comp_prices": [75, 39.5, 39.0],
-            "prev_comp_prices": [74, 39.24, 39.24],
-        }
+    result = asyncio.run(
+        app.ainvoke(
+            {
+                **base,
+                "comp_prices": [75, 39.5, 39.0],
+                "prev_comp_prices": [74, 39.24, 39.24],
+            }
+        )
     )
     assert result["reason"]
 
 
 def test_app_invoke_reason_single_trigger():
-    result = app.invoke(
-        {
-            **base,
-            "comp_prices": [100, 39.5, 39.0],
-            "prev_comp_prices": [74, 39.24, 39.24],
-        }
+    result = asyncio.run(
+        app.ainvoke(
+            {
+                **base,
+                "comp_prices": [100, 39.5, 39.0],
+                "prev_comp_prices": [74, 39.24, 39.24],
+            }
+        )
     )
     assert result["reason"]
 
@@ -2789,7 +2888,7 @@ def test_app_invoke_reason_cap_exceeded():
         "max_price": 1000,
         "anchor": 30,
     }
-    result = app.invoke(proceed)
+    result = asyncio.run(app.ainvoke(proceed))
     assert result["reason"]
 
 
@@ -2805,7 +2904,7 @@ def test_app_invoke_reason_direct():
         "max_price": 1000,
         "anchor": 37,
     }
-    result = app.invoke(proceed)
+    result = asyncio.run(app.ainvoke(proceed))
     assert result["reason"]
 
 
@@ -2823,7 +2922,7 @@ def test_app_invoke_direct_path_logs_one_node_end_per_executed_node(capsys):
         "anchor": 37,
     }
 
-    app.invoke(proceed)
+    asyncio.run(app.ainvoke(proceed))
 
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     node_ends = [line["node"] for line in lines if line["event"] == "node_end"]
@@ -2864,7 +2963,7 @@ def test_app_invoke_reason_llm(monkeypatch):
         "max_price": 55,
         "anchor": 56,
     }
-    result = app.invoke(proceed)
+    result = asyncio.run(app.ainvoke(proceed))
     assert result["llm_step_pct"] == 0.02
     assert "Model rationale: Test rationale." in result["reason"]
 
@@ -2893,7 +2992,7 @@ def test_app_invoke_logs_never_contain_a_price_value_or_the_system_prompt(
         "anchor": 56,
     }
 
-    result = app.invoke(proceed)
+    result = asyncio.run(app.ainvoke(proceed))
 
     out = capsys.readouterr().out
     cleaned = []
@@ -2937,7 +3036,7 @@ def _step_decision_result(step_pct=0.02, rationale="ok"):
 def test_llm_step_size_success_first_try_reaches_compute_step(monkeypatch):
     fake = _FakeStepLLM(_step_decision_result())
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    result = app.invoke(_llm_proceed_state())
+    result = asyncio.run(app.ainvoke(_llm_proceed_state()))
     assert fake.call_count == 1
     assert result["llm_attempts"] == 1
     assert result["llm_step_pct"] == 0.02
@@ -2954,8 +3053,8 @@ def test_llm_step_size_throttle_twice_then_success(monkeypatch):
         ]
     )
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
-    result = llm_step_size_node(_llm_state())
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
+    result = asyncio.run(llm_step_size_node(_llm_state()))
     assert fake.call_count == 3
     assert result["llm_attempts"] == 3
     assert result["llm_step_pct"] == 0.02
@@ -2967,8 +3066,8 @@ def test_llm_step_size_throttle_twice_then_success(monkeypatch):
 def test_llm_step_size_throttle_three_times_escalates(monkeypatch):
     fake = _FakeStepLLM([_client_error("ThrottlingException")] * 3)
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
-    result = app.invoke(_llm_proceed_state())
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
+    result = asyncio.run(app.ainvoke(_llm_proceed_state()))
     assert result["escalation_cause"] == "llm_failed"
     assert result["tier"] == "medium"
     assert "price" not in result
@@ -2980,8 +3079,8 @@ def test_llm_step_size_throttle_three_times_escalates(monkeypatch):
 def test_llm_step_size_none_three_times_escalates(monkeypatch):
     fake = _FakeStepLLM([{"parsed": None, "parsing_error": None, "raw": None}] * 3)
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
-    result = app.invoke(_llm_proceed_state())
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
+    result = asyncio.run(app.ainvoke(_llm_proceed_state()))
     assert result["escalation_cause"] == "llm_failed"
     assert result["tier"] == "medium"
     assert "price" not in result
@@ -2992,8 +3091,8 @@ def test_llm_step_size_none_three_times_escalates(monkeypatch):
 def test_llm_step_size_non_retryable_code_stops_after_one_attempt(monkeypatch):
     fake = _FakeStepLLM([_client_error("AccessDeniedException", "denied")])
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
-    result = llm_step_size_node(_llm_state())
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
+    result = asyncio.run(llm_step_size_node(_llm_state()))
     assert fake.call_count == 1
     assert result["llm_attempts"] == 1
     assert result["escalation_cause"] == "llm_failed"
@@ -3031,7 +3130,7 @@ def test_llm_step_size_budget_exhausted_full_graph_escalates(
     fake = _FakeStepLLM(_step_decision_result())
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
 
-    result = app.invoke(_llm_proceed_state())
+    result = asyncio.run(app.ainvoke(_llm_proceed_state()))
 
     assert fake.call_count == 0
     assert result["escalation_cause"] == "budget_exceeded"
@@ -3052,8 +3151,8 @@ def test_llm_step_size_schema_failure_then_success(monkeypatch):
         ]
     )
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
-    result = llm_step_size_node(_llm_state())
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
+    result = asyncio.run(llm_step_size_node(_llm_state()))
     assert fake.call_count == 2
     assert result["llm_attempts"] == 2
     assert result["llm_step_pct"] == 0.02
@@ -3068,8 +3167,8 @@ def test_llm_step_size_connection_error_then_success(monkeypatch):
         ]
     )
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
-    monkeypatch.setattr("src.agent.time.sleep", lambda seconds: None)
-    result = llm_step_size_node(_llm_state())
+    monkeypatch.setattr("src.agent.BACKOFF_SECONDS", (0, 0))
+    result = asyncio.run(llm_step_size_node(_llm_state()))
     assert fake.call_count == 2
     assert result["llm_attempts"] == 2
     assert result["llm_step_pct"] == 0.02
@@ -3080,10 +3179,12 @@ def test_llm_step_size_backoff_schedule(monkeypatch):
     fake = _FakeStepLLM([_client_error("ThrottlingException")] * 3)
     monkeypatch.setattr("src.agent.get_step_llm", lambda: fake)
     sleep_calls = []
-    monkeypatch.setattr(
-        "src.agent.time.sleep", lambda seconds: sleep_calls.append(seconds)
-    )
-    llm_step_size_node(_llm_state())
+
+    async def fake_sleep(seconds):
+        sleep_calls.append(seconds)
+
+    monkeypatch.setattr("src.agent.asyncio.sleep", fake_sleep)
+    asyncio.run(llm_step_size_node(_llm_state()))
     assert sleep_calls == [1, 2]
 
 
@@ -3098,7 +3199,7 @@ def test_escalate_node_llm_failed():
         ],
         "llm_attempts": 3,
     }
-    result = escalate_node(state)
+    result = asyncio.run(escalate_node(state))
     assert result["needs_brief"] is False
     assert result["detail_pack"] == {
         "llm_errors": state["llm_errors"],
@@ -3120,7 +3221,7 @@ def test_app_invoke_persists_priced_decision_and_monthly_state(_mock_staging_db)
         "max_price": 1000,
         "anchor": 37,
     }
-    result = app.invoke(proceed)
+    result = asyncio.run(app.ainvoke(proceed))
     outcome, price = conn.execute("SELECT outcome, price FROM decisions").fetchone()
     assert outcome == "priced"
     assert price == result["price"]
@@ -3144,7 +3245,7 @@ def test_app_invoke_persists_input_hash_matches_fingerprint(_mock_staging_db):
         "max_price": 1000,
         "anchor": 37,
     }
-    app.invoke(proceed)
+    asyncio.run(app.ainvoke(proceed))
     input_hash, inputs_json = conn.execute(
         "SELECT input_hash, inputs FROM decisions"
     ).fetchone()
@@ -3172,7 +3273,7 @@ def test_app_invoke_persists_cap_exceeded_escalation(_mock_staging_db):
         "max_price": 1000,
         "anchor": 30,
     }
-    result = app.invoke(proceed)
+    result = asyncio.run(app.ainvoke(proceed))
     outcome, price, brief_json = conn.execute(
         "SELECT outcome, price, brief FROM decisions"
     ).fetchone()
@@ -3191,8 +3292,10 @@ def test_app_invoke_persists_cap_exceeded_escalation(_mock_staging_db):
 
 def test_app_invoke_persists_no_change_decision(_mock_staging_db):
     conn = _mock_staging_db
-    app.invoke(
-        {**base, "comp_prices": [101, 100, 99], "prev_comp_prices": [100, 100, 100]}
+    asyncio.run(
+        app.ainvoke(
+            {**base, "comp_prices": [101, 100, 99], "prev_comp_prices": [100, 100, 100]}
+        )
     )
     outcome, price = conn.execute("SELECT outcome, price FROM decisions").fetchone()
     assert outcome == "no_change"
@@ -3214,7 +3317,7 @@ def test_app_invoke_escalated_run_opens_escalation_priced_run_does_not(
         "max_price": 1000,
         "anchor": 37,
     }
-    app.invoke(priced_proceed)
+    asyncio.run(app.ainvoke(priced_proceed))
     assert staging.has_open_escalation(conn, "g4") is False
 
     cap_exceeded_proceed = {
@@ -3229,7 +3332,7 @@ def test_app_invoke_escalated_run_opens_escalation_priced_run_does_not(
         "max_price": 1000,
         "anchor": 30,
     }
-    app.invoke(cap_exceeded_proceed)
+    asyncio.run(app.ainvoke(cap_exceeded_proceed))
     assert staging.has_open_escalation(conn, "g4") is True
 
 
@@ -3246,7 +3349,7 @@ def test_app_invoke_escalate_then_new_observation_held(_mock_staging_db):
         "max_price": 1000,
         "anchor": 30,
     }
-    app.invoke(escalate_proceed)
+    asyncio.run(app.ainvoke(escalate_proceed))
 
     # A later observed_at: a distinct observation of the same product, not a
     # re-run of the same one (which the decisions UNIQUE constraint rejects).
@@ -3264,7 +3367,7 @@ def test_app_invoke_escalate_then_new_observation_held(_mock_staging_db):
         "max_price": 1000,
         "anchor": 38,
     }
-    result = app.invoke(held_proceed)
+    result = asyncio.run(app.ainvoke(held_proceed))
     assert result["gate"] == "held"
     assert result["reason"].startswith("Held")
 
@@ -3291,8 +3394,8 @@ def test_app_invoke_duplicate_resend_returns_stored_decision(_mock_staging_db):
         "max_price": 1000,
         "anchor": 37,
     }
-    app.invoke(proceed)
-    result = app.invoke(proceed)
+    asyncio.run(app.ainvoke(proceed))
+    result = asyncio.run(app.ainvoke(proceed))
     assert result["gate"] == "duplicate"
     assert result["stored_decision"]["product_id"] == "g4"
     count = conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
@@ -3312,10 +3415,10 @@ def test_app_invoke_conflict_same_key_different_comp_prices(_mock_staging_db):
         "max_price": 1000,
         "anchor": 37,
     }
-    app.invoke(proceed)
+    asyncio.run(app.ainvoke(proceed))
 
     conflicting_proceed = {**proceed, "comp_prices": [80, 41, 35]}
-    result = app.invoke(conflicting_proceed)
+    result = asyncio.run(app.ainvoke(conflicting_proceed))
     assert result["escalation_cause"] == "data_conflict"
     count = conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0]
     assert count == 1
@@ -3348,7 +3451,7 @@ def test_app_invoke_held_run_records_held_decision_and_skips_llm(
         "max_price": 1000,
         "anchor": 30,
     }
-    app.invoke(cap_exceeded_proceed)
+    asyncio.run(app.ainvoke(cap_exceeded_proceed))
 
     held_proceed = {
         **base,
@@ -3362,7 +3465,7 @@ def test_app_invoke_held_run_records_held_decision_and_skips_llm(
         "max_price": 1000,
         "anchor": 38,
     }
-    result = app.invoke(held_proceed)
+    result = asyncio.run(app.ainvoke(held_proceed))
     assert result["reason"].startswith("Held")
     assert "band" not in result
     assert "target_price" not in result
@@ -3760,7 +3863,7 @@ def test_persist_node_rounding_branch_no_change(_mock_staging_db):
         "action": "proceed",
         "reason": "No change: price stays at 39.00.",
     }
-    result = persist_node(state)
+    result = asyncio.run(persist_node(state))
     assert result == {}
 
     outcome = conn.execute(
@@ -3805,7 +3908,7 @@ def test_persist_node_no_anchor_or_current_price_skips_monthly_state(_mock_stagi
             "prev_comp_prices": [74, 39.24, 39.24],
         },
     }
-    result = persist_node(state)
+    result = asyncio.run(persist_node(state))
     assert result == {}
 
     count = conn.execute(
@@ -3852,7 +3955,7 @@ def test_persist_node_does_not_write_llm_calls_even_with_usage_in_state(
             }
         ],
     }
-    result = persist_node(state)
+    result = asyncio.run(persist_node(state))
     assert result == {}
 
     outcome = conn.execute(
@@ -3874,7 +3977,7 @@ def test_usage_writer_writes_provider_and_model_id_for_bedrock(_mock_staging_db)
         "request_id": "req-bedrock-1",
         "outcome": "ok",
     }
-    _usage_writer(state, "step")(record)
+    asyncio.run(_usage_writer(state, "step")(record))
 
     row = conn.execute(
         "SELECT request_id, provider, model_id FROM llm_calls"
@@ -3899,7 +4002,7 @@ def test_usage_writer_writes_provider_and_model_id_for_anthropic(
         "request_id": "msg_anthropic_1",
         "outcome": "ok",
     }
-    _usage_writer(state, "step")(record)
+    asyncio.run(_usage_writer(state, "step")(record))
 
     row = conn.execute(
         "SELECT request_id, provider, model_id, input_price_per_mtok, "
@@ -3918,7 +4021,7 @@ def test_usage_writer_invalid_output_attempt_writes_row_with_cost(_mock_staging_
         "request_id": "req-1",
         "outcome": "invalid_output",
     }
-    _usage_writer(state, "step")(record)
+    asyncio.run(_usage_writer(state, "step")(record))
 
     row = conn.execute(
         "SELECT call, attempt, outcome, estimated_cost_usd FROM llm_calls"
@@ -3936,7 +4039,7 @@ def test_usage_writer_none_tokens_writes_row_with_none_cost(_mock_staging_db):
         "request_id": None,
         "outcome": "invalid_output",
     }
-    _usage_writer(state, "step")(record)
+    asyncio.run(_usage_writer(state, "step")(record))
 
     row = conn.execute(
         "SELECT call, attempt, outcome, estimated_cost_usd FROM llm_calls"
@@ -4031,13 +4134,13 @@ def test_persist_crash_midway_saves_nothing_and_resend_recovers(
     with monkeypatch.context() as patch:
         patch.setattr("src.agent.staging.open_escalation", crash)
         with pytest.raises(RuntimeError, match="simulated crash"):
-            app.invoke(proceed)
+            asyncio.run(app.ainvoke(proceed))
 
     assert conn.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == 0
     assert conn.execute("SELECT COUNT(*) FROM monthly_state").fetchone()[0] == 0
 
     # Resending the same observation must now create the escalation.
-    app.invoke(proceed)
+    asyncio.run(app.ainvoke(proceed))
     assert staging.has_open_escalation(conn, "g4") is True
 
 
@@ -4059,15 +4162,15 @@ def test_persist_commits_held_and_conflict_paths(_mock_staging_db):
     }
 
     # Main path: a normal escalation.
-    app.invoke(proceed)
+    asyncio.run(app.ainvoke(proceed))
     assert conn.in_transaction is False
 
     # Held path: a new observation while that escalation is still open.
-    held = app.invoke({**proceed, "observed_at": "2018-09-02T10:00:00Z"})
+    held = asyncio.run(app.ainvoke({**proceed, "observed_at": "2018-09-02T10:00:00Z"}))
     assert held["gate"] == "held"
     assert conn.in_transaction is False
 
     # Conflict path: the first observation's key with different prices.
-    conflict = app.invoke({**proceed, "comp_prices": [81, 40, 35]})
+    conflict = asyncio.run(app.ainvoke({**proceed, "comp_prices": [81, 40, 35]}))
     assert conflict["gate"] == "conflict"
     assert conn.in_transaction is False

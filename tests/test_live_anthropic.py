@@ -18,6 +18,7 @@ Prints (never the key or a Settings object, only these primitive fields):
 run_id, request_id, input/output tokens, and estimated cost per call.
 """
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 
@@ -143,8 +144,10 @@ def test_get_step_llm_live_call_returns_valid_step_decision():
         HumanMessage(content=human_text),
     ]
 
-    parsed, errors, attempts, usage = invoke_with_retries(
-        get_step_llm(), messages, run_id=run_id, product_id="synthetic-step"
+    parsed, errors, attempts, usage = asyncio.run(
+        invoke_with_retries(
+            get_step_llm(), messages, run_id=run_id, product_id="synthetic-step"
+        )
     )
 
     record = _assert_one_successful_attempt(
@@ -185,8 +188,13 @@ def test_get_cap_brief_llm_live_call_returns_valid_brief():
         HumanMessage(content=human_text),
     ]
 
-    parsed, errors, attempts, usage = invoke_with_retries(
-        get_cap_brief_llm(), messages, run_id=run_id, product_id="synthetic-cap-brief"
+    parsed, errors, attempts, usage = asyncio.run(
+        invoke_with_retries(
+            get_cap_brief_llm(),
+            messages,
+            run_id=run_id,
+            product_id="synthetic-cap-brief",
+        )
     )
 
     record = _assert_one_successful_attempt(
@@ -229,11 +237,13 @@ def test_get_market_brief_llm_live_call_returns_valid_brief():
         HumanMessage(content=human_text),
     ]
 
-    parsed, errors, attempts, usage = invoke_with_retries(
-        get_market_brief_llm(),
-        messages,
-        run_id=run_id,
-        product_id="synthetic-market-brief",
+    parsed, errors, attempts, usage = asyncio.run(
+        invoke_with_retries(
+            get_market_brief_llm(),
+            messages,
+            run_id=run_id,
+            product_id="synthetic-market-brief",
+        )
     )
 
     record = _assert_one_successful_attempt(
@@ -276,7 +286,9 @@ def test_app_invoke_live_reaches_step_llm_and_persists_anthropic_usage(
     settings = get_settings()
     tracing_was_on = tracing_enabled(settings)
     try:
-        result = app.invoke(state, config=get_trace_config(run_id, state["product_id"]))
+        result = asyncio.run(
+            app.ainvoke(state, config=get_trace_config(run_id, state["product_id"]))
+        )
     finally:
         shutdown_tracing()
 

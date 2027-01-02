@@ -31,9 +31,9 @@ stream, or anything else -- carries that limit automatically; no caller
 passes it.
 """
 
+import asyncio
 import os
 import sqlite3
-import time
 from functools import lru_cache
 
 import anthropic
@@ -357,8 +357,10 @@ def _extract_usage(raw):
     return input_tokens, output_tokens, request_id
 
 
-def invoke_with_retries(llm, messages, run_id=None, product_id=None, on_usage=None):
-    """Call llm.invoke(messages) with retries, schema-agnostic (reusable by escalation briefs).
+async def invoke_with_retries(
+    llm, messages, run_id=None, product_id=None, on_usage=None
+):
+    """Await llm.ainvoke(messages) with retries, schema-agnostic (reusable by escalation briefs).
 
     Retries up to MAX_ATTEMPTS times on: a retryable ClientError code
     (RETRYABLE_CODES), a retryable anthropic SDK exception
@@ -378,17 +380,17 @@ def invoke_with_retries(llm, messages, run_id=None, product_id=None, on_usage=No
     Records don't carry "call": only the caller knows which prompt it sent.
 
     on_usage is optional (default None, so existing callers are unaffected).
-    When given, it is called exactly once per answered attempt -- the same
-    ones added to llm_usage ("ok" and "invalid_output") -- with that
-    attempt's record, right after the record is built and before the loop
-    retries or returns. An attempt that raised gets no call, same as it
-    gets no llm_usage record. This function stays schema-agnostic and free
-    of any database code: on_usage is how a caller persists one attempt's
-    usage immediately instead of waiting for the whole call to finish. If
-    on_usage raises, the exception propagates out of this function
-    uncaught -- it is not caught by the retry logic above, so a failure to
-    save usage is never mistaken for a retryable failure of the LLM call,
-    and the attempt is never retried because of it.
+    It is an async callback: when given, it is awaited exactly once per
+    answered attempt -- the same ones added to llm_usage ("ok" and
+    "invalid_output") -- with that attempt's record, right after the record
+    is built and before the loop retries or returns. An attempt that raised
+    gets no call, same as it gets no llm_usage record. This function stays
+    schema-agnostic and free of any database code: on_usage is how a caller
+    persists one attempt's usage immediately instead of waiting for the
+    whole call to finish. If on_usage raises, the exception propagates out
+    of this function uncaught -- it is not caught by the retry logic above,
+    so a failure to save usage is never mistaken for a retryable failure of
+    the LLM call, and the attempt is never retried because of it.
 
     Logs one "llm_retry" (WARNING) right before each backoff sleep, and one
     "llm_failed" (ERROR) when every attempt is exhausted (or a non-retryable
@@ -408,7 +410,7 @@ def invoke_with_retries(llm, messages, run_id=None, product_id=None, on_usage=No
 
     for attempt in range(MAX_ATTEMPTS):
         try:
-            result = llm.invoke(messages)
+            result = await llm.ainvoke(messages)
             raw = result.get("raw")
             input_tokens, output_tokens, request_id = _extract_usage(raw)
             record = {
@@ -424,19 +426,19 @@ def invoke_with_retries(llm, messages, run_id=None, product_id=None, on_usage=No
                 llm_errors.append("invalid output: failed schema validation")
                 error_codes.append("invalid_output")
                 if on_usage is not None:
-                    on_usage(record)
+                    await on_usage(record)
             elif result["parsed"] is None:
                 record = {**record, "outcome": "invalid_output"}
                 llm_usage.append(record)
                 llm_errors.append("invalid output: no structured answer")
                 error_codes.append("invalid_output")
                 if on_usage is not None:
-                    on_usage(record)
+                    await on_usage(record)
             else:
                 record = {**record, "outcome": "ok"}
                 llm_usage.append(record)
                 if on_usage is not None:
-                    on_usage(record)
+                    await on_usage(record)
                 return result["parsed"], llm_errors, attempt + 1, llm_usage
         except ClientError as e:
             code = e.response["Error"]["Code"]
@@ -464,7 +466,7 @@ def invoke_with_retries(llm, messages, run_id=None, product_id=None, on_usage=No
                 attempt=attempt + 1,
                 error_code=error_codes[-1],
             )
-            time.sleep(BACKOFF_SECONDS[attempt])
+            await asyncio.sleep(BACKOFF_SECONDS[attempt])
 
     log_event(
         "llm_failed",
@@ -493,7 +495,7 @@ def _usage_writer(state, call):
     """
     active = active_llm_config()
 
-    def on_usage(record):
+    async def on_usage(record):
         rows = _llm_call_rows(
             {
                 "run_id": state["run_id"],
@@ -511,7 +513,7 @@ def _usage_writer(state, call):
     return on_usage
 
 
-def _cap_brief(state):
+async def _cap_brief(state):
     """Ask the LLM for a cap-exceeded brief (one_time_jump vs multi_month_path).
 
     Fills CAP_BRIEF_HUMAN_TEMPLATE from state, including the plain-English
@@ -547,7 +549,7 @@ def _cap_brief(state):
         HumanMessage(content=human_text),
     ]
 
-    parsed, llm_errors, attempts, llm_usage = invoke_with_retries(
+    parsed, llm_errors, attempts, llm_usage = await invoke_with_retries(
         get_cap_brief_llm(),
         messages,
         run_id=state["run_id"],
@@ -564,7 +566,7 @@ def _cap_brief(state):
     )
 
 
-def _market_brief(state):
+async def _market_brief(state):
     """Ask the LLM for a market-move brief (market_shift vs data_error vs unclear).
 
     Fills MARKET_BRIEF_HUMAN_TEMPLATE from state, including the triggered
@@ -596,7 +598,7 @@ def _market_brief(state):
         HumanMessage(content=human_text),
     ]
 
-    parsed, llm_errors, attempts, llm_usage = invoke_with_retries(
+    parsed, llm_errors, attempts, llm_usage = await invoke_with_retries(
         get_market_brief_llm(),
         messages,
         run_id=state["run_id"],
@@ -648,7 +650,7 @@ def validate_input_node(state: PipelineState) -> dict:
     return {"observed_date": parsed, "observed_key": canonical_timestamp(parsed)}
 
 
-def gate_node(state: PipelineState) -> dict:
+async def gate_node(state: PipelineState) -> dict:
     """Idempotency and hold gate: decide whether this observation runs at all.
 
     Checks, in this order:
@@ -662,6 +664,9 @@ def gate_node(state: PipelineState) -> dict:
 
     The key lookup comes first so a resend always gets its stored answer,
     even if the product has since been held.
+
+    async because LangGraph runs normal nodes in a separate thread under
+    ainvoke, and a SQLite connection only works in the thread that opened it.
     """
     conn = get_connection()
     new_hash = observation_fingerprint(
@@ -792,7 +797,7 @@ def run_budget_exhausted(run_id) -> bool:
     return spent >= get_settings().max_run_cost_usd
 
 
-def llm_step_size_node(state: PipelineState) -> dict:
+async def llm_step_size_node(state: PipelineState) -> dict:
     """Ask the LLM how large a step to take toward the target (llm path only).
 
     Sends the fixed rules (STEP_SIZE_SYSTEM_PROMPT) and this observation's
@@ -857,7 +862,7 @@ def llm_step_size_node(state: PipelineState) -> dict:
         HumanMessage(content=human_text),
     ]
 
-    parsed, llm_errors, attempts, llm_usage = invoke_with_retries(
+    parsed, llm_errors, attempts, llm_usage = await invoke_with_retries(
         get_step_llm(),
         messages,
         run_id=state["run_id"],
@@ -937,7 +942,7 @@ def enforce_bounds_node(state: PipelineState) -> dict:
     }
 
 
-def escalate_node(state: PipelineState) -> dict:
+async def escalate_node(state: PipelineState) -> dict:
     """Merged escalation for competitor_move, cap_exceeded, llm_failed,
     data_conflict and budget_exceeded.
 
@@ -1014,9 +1019,9 @@ def escalate_node(state: PipelineState) -> dict:
             )
         else:
             if cause == "cap_exceeded":
-                brief, errors, attempts, usage = _cap_brief(state)
+                brief, errors, attempts, usage = await _cap_brief(state)
             elif cause == "competitor_move":
-                brief, errors, attempts, usage = _market_brief(state)
+                brief, errors, attempts, usage = await _market_brief(state)
             else:
                 raise ValueError(
                     f"unexpected escalation_cause needing a brief: {cause}"
@@ -1209,8 +1214,11 @@ def _llm_call_rows(state, provider, model_id, input_price, output_price) -> list
     return rows
 
 
-def persist_node(state: PipelineState) -> dict:
+async def persist_node(state: PipelineState) -> dict:
     """Write this run's decision, and its monthly state if priced, to the staging DB.
+
+    async because LangGraph runs normal nodes in a separate thread under
+    ainvoke, and a SQLite connection only works in the thread that opened it.
 
     Checked before the usual outcome logic:
     - gate == 'conflict': the (product_id, observed_key) key is already
